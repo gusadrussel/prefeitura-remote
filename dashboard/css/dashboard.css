@@ -364,6 +364,28 @@ dialog { max-width: min(40rem, 92vw); max-height: 90vh; overflow: auto; }
 dialog textarea, dialog select { width: 100%; padding: 8px; border: 1px solid var(--line); color: var(--ink); background: var(--paper); }
 dialog textarea { resize: vertical; }
 .tool-item p { white-space: pre-wrap; overflow-wrap: anywhere; }
+#ticket-list { display: grid; gap: 14px; margin-top: 18px; }
+.ticket-card { min-width: 0; padding: 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); }
+.ticket-header, .ticket-meta, .ticket-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.ticket-header { justify-content: space-between; }
+.ticket-number { font-size: 11px; letter-spacing: .09em; font-weight: 700; color: var(--muted); }
+.ticket-status { padding: 5px 10px; border-radius: 20px; background: #e9edf2; color: #3d4c61; font-size: 12px; font-weight: 600; }
+.ticket-status[data-status="in_progress"] { background: #e0edff; color: #244e85; }
+.ticket-status[data-status="waiting"] { background: #fff0ce; color: #795412; }
+.ticket-status[data-status="closed"], .ticket-status[data-status="resolved"] { background: #dfefe6; color: #245e42; }
+.ticket-card h3 { margin: 14px 0 8px; font-size: 17px; overflow-wrap: anywhere; }
+.ticket-description { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 18px; line-height: 1.6; }
+.ticket-meta { justify-content: space-between; font-size: 12px; color: var(--muted); }
+.ticket-actions { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.tool-card .ticket-action { min-height: 40px; padding: 9px 15px; border-radius: 9px; font-size: 13px; font-weight: 600; }
+.tool-card .ticket-edit { margin-left: auto; background: transparent; color: var(--muted); }
+.ticket-feedback:empty { display: none; }
+.ticket-feedback { margin: 12px 0 0; font-size: 13px; }
+@media (max-width: 540px) {
+  .ticket-card { padding: 15px; }
+  .ticket-actions > button { flex: 1 1 100%; }
+  .tool-card .ticket-edit { margin-left: 0; }
+}
 dialog input, .chat-compose input { max-width: 100%; padding: 8px; border: 1px solid var(--line); color: var(--ink); background: var(--paper); }
 .detail-panel { scroll-margin-top: calc(var(--header-height) + 16px); }
 .detail-meta { overflow-wrap: anywhere; }

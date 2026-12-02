@@ -1066,9 +1066,27 @@
       techBox.innerHTML=techs.map(t=>`<div class="tool-item"><strong>${escapeHtml(t.display_name)}</strong> · ${escapeHtml(t.username)} ${t.authorized?'':'(revogado)'} ${canManage ? `<button type="button" data-edit-tech="${t.id}">Editar conta</button>` : ''}</div>`).join('')||'<p>Nenhum técnico cadastrado.</p>';
       const statuses = {open:'Aberto',in_progress:'Em andamento',waiting:'Aguardando',resolved:'Resolvido',closed:'Fechado'};
       const priorities = {low:'Baixa',normal:'Normal',high:'Alta',urgent:'Urgente'};
-      ticketBox.innerHTML=tickets.map(t=>`<div class="tool-item"><strong>#${t.id} ${escapeHtml(t.title)}</strong><p>${escapeHtml(t.description)}</p>${escapeHtml(statuses[t.status] || t.status)} · ${escapeHtml(priorities[t.priority] || t.priority)} <button type="button" data-edit-ticket="${t.id}">Editar chamado</button></div>`).join('')||'<p>Nenhum chamado.</p>';
+      ticketBox.innerHTML=tickets.map(t=>{
+        const finished = ['resolved', 'closed'].includes(t.status);
+        const action = (status, label, primary = false) => `<button type="button" class="ticket-action ${primary ? 'primary-button' : ''}" data-ticket-id="${t.id}" data-ticket-status="${status}">${label}</button>`;
+        return `<article class="ticket-card"><header class="ticket-header"><span class="ticket-number">CHAMADO #${t.id}</span><span class="ticket-status" data-status="${escapeHtml(t.status)}">${escapeHtml(statuses[t.status] || t.status)}</span></header><h3>${escapeHtml(t.title)}</h3><p class="ticket-description">${escapeHtml(t.description)}</p><div class="ticket-meta"><span>Prioridade: <strong>${escapeHtml(priorities[t.priority] || t.priority)}</strong></span><span>Atualizado ${escapeHtml(formatTime(t.updated_at))}</span></div><footer class="ticket-actions">${finished ? action('open', 'Reabrir chamado', true) : `${t.status !== 'in_progress' ? action('in_progress', 'Iniciar atendimento', true) : ''}${action('closed', 'Finalizar chamado', t.status === 'in_progress')}${t.status === 'in_progress' ? action('waiting', 'Colocar em espera') : ''}`}<button type="button" class="ticket-action ticket-edit" data-edit-ticket="${t.id}">Editar detalhes</button></footer><p class="ticket-feedback" role="status" aria-live="polite"></p></article>`;
+      }).join('')||'<p>Nenhum chamado.</p>';
       techBox.querySelectorAll('[data-edit-tech]').forEach(button => button.addEventListener('click', () => editTechnician(techs.find(t => t.id === Number(button.dataset.editTech)))));
       ticketBox.querySelectorAll('[data-edit-ticket]').forEach(button => button.addEventListener('click', () => editTicket(tickets.find(t => t.id === Number(button.dataset.editTicket)))));
+      ticketBox.querySelectorAll('[data-ticket-status]').forEach(button => button.addEventListener('click', async () => {
+        const card = button.closest('.ticket-card');
+        const feedback = card.querySelector('.ticket-feedback');
+        const buttons = [...card.querySelectorAll('button')];
+        buttons.forEach(item => { item.disabled = true; });
+        feedback.textContent = 'Salvando alteração…';
+        try {
+          await api(`/api/v1/admin/tickets/${button.dataset.ticketId}?status=${encodeURIComponent(button.dataset.ticketStatus)}`, {method:'PATCH'});
+          if (session === installationSession) await loadAdminTools();
+        } catch (error) {
+          feedback.textContent = error.message;
+          buttons.forEach(item => { item.disabled = false; });
+        }
+      }));
     } catch (error) {
       if (session !== installationSession) return;
       adminTools.classList.add("hidden");
