@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 from agent.client_app import ClientApp
 from agent.consent import ConsentController
 from agent.connection import run_websocket_session
+from agent.connection_diagnostics import ConnectionFailure
+from agent.remote_input import RemoteInputController
 from tests.test_screen_capture import FakeScreenCapture
 
 
@@ -74,6 +76,61 @@ class LocalConsentTests(unittest.TestCase):
         self.assertTrue(stop.is_set())
         self.assertEqual(capture.close_count, 1)
 
+    def test_main_window_end_request_closes_capture_when_input_backend_hangs(self):
+        client = ClientApp("a", "http://127.0.0.1")
+        capture = FakeScreenCapture()
+        view = self.controller()
+        control = self.controller("control")
+        for consent in (view, control):
+            consent._emit("accept", "request")
+            self.assertTrue(consent.activate("request"))
+            consent.poll()  # consume the synthetic local acceptance
+        entered, release = Event(), Event()
+        backend = MagicMock()
+        def stuck_move(*args):
+            entered.set()
+            release.wait()
+        backend.moveTo.side_effect = stuck_move
+        inputs = RemoteInputController(backend=backend)
+        stop = Event()
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.recv.side_effect = [
+            '{"type":"hello_ack","agent_id":"a","heartbeat_interval":30}',
+            '{"type":"screen.start","max_fps":1}',
+            '{"type":"control.start"}',
+            TimeoutError(),
+            '{"type":"disconnect_ack"}',
+        ]
+
+        def send(raw):
+            message = json.loads(raw)
+            if message["type"] == "control.start_ack":
+                self.assertTrue(message["accepted"])
+                inputs.apply({"type":"control.input", "action":"pointer.move", "x":0.5, "y":0.5})
+                self.assertTrue(entered.wait(1))
+                client.end_session.set()
+        connection.send.side_effect = send
+        try:
+            with patch("agent.connection.connect", return_value=connection), \
+                 patch("agent.connection.ConsentController", side_effect=[view, control]), \
+                 patch("agent.remote_input.STOP_WAIT_SECONDS", 0.05):
+                with self.assertRaises(ConnectionFailure):
+                    run_websocket_session("http://127.0.0.1", "a", "fake-token", 300, lambda: None,
+                                          stop_event=stop, screen_capture_factory=MagicMock(return_value=capture),
+                                          remote_input_factory=lambda: inputs, client_app=client)
+            self.assertEqual(capture.close_count, 1)
+            self.assertFalse(view.is_active("view"))
+            sent = [json.loads(call.args[0])["type"] for call in connection.send.call_args_list]
+            self.assertNotIn("control.stop_ack", sent)
+            self.assertNotIn("session.user_stop", sent)
+            self.assertEqual(client._updates["session"], ("Encerramento do controle não confirmado", False))
+            client.session_status("Compartilhamento inativo")
+            self.assertEqual(client._updates["session"], ("Encerramento do controle não confirmado", False))
+        finally:
+            release.set()
+            inputs.stop()
+
     def test_agent_denies_capture_and_input_without_consent(self):
         stop = Event()
         connection = MagicMock()
@@ -99,3 +156,30 @@ class LocalConsentTests(unittest.TestCase):
                     if json.loads(call.args[0])["type"] in {"screen.start_ack","control.start_ack"}]
         self.assertEqual(len(refusals), 2)
         self.assertTrue(all(not item["accepted"] for item in refusals))
+
+    def test_unconfirmed_stop_blocks_new_view_consent_after_reconnect(self):
+        client = ClientApp("a", "http://127.0.0.1")
+        client.control_stop_unconfirmed()
+        stop = Event()
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.recv.side_effect = [
+            '{"type":"hello_ack","agent_id":"a","heartbeat_interval":30}',
+            '{"type":"session.consent_request","request_id":"new","technician_name":"Test",'
+            '"mode":"view","hostname":"TEST","expires_in":30}',
+            '{"type":"disconnect_ack"}',
+        ]
+        def send(raw):
+            message = json.loads(raw)
+            if message["type"] == "session.consent_response":
+                self.assertFalse(message["accepted"])
+                stop.set()
+        connection.send.side_effect = send
+        view, control = MagicMock(), MagicMock()
+        view.poll.return_value = control.poll.return_value = None
+        with patch("agent.connection.connect", return_value=connection), \
+             patch("agent.connection.ConsentController", side_effect=[view, control]):
+            run_websocket_session("http://127.0.0.1", "a", "fake-token", 300, lambda: None,
+                                  stop_event=stop, client_app=client)
+        self.assertTrue(stop.is_set())
+        view.request.assert_not_called()

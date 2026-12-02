@@ -47,7 +47,10 @@ class ConnectionCleanupTests(unittest.IsolatedAsyncioTestCase):
         consent = state.remote_consent.create("a", 1, "Test", principal="dashboard-admin", bootstrap=True)
         state.remote_consent.respond(consent.request_id, "a", 1, True)
         state.remote_consent.attach_ticket(consent.request_id, ticket, 30)
-        socket = SimpleNamespace(app=SimpleNamespace(state=state), query_params={"ticket":ticket},
+        socket = SimpleNamespace(app=SimpleNamespace(state=state),
+                                 scope={"query_string": b"", "subprotocols": [
+                                     screen.SCREEN_PROTOCOL, f"{screen.TICKET_PROTOCOL_PREFIX}{ticket}",
+                                 ]},
                                  accept=AsyncMock(side_effect=asyncio.CancelledError()))
         with patch.object(screen, "_is_secure_or_loopback", return_value=True), \
              patch.object(screen, "_websocket_connection_allowed", return_value=True), \
@@ -55,6 +58,7 @@ class ConnectionCleanupTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await screen.screen_viewer(socket, 1)
         self.assertIsNone(state.screen_streams.get("a"))
+        socket.accept.assert_awaited_once_with(subprotocol=screen.SCREEN_PROTOCOL)
 
     async def test_duplicate_handshake_does_not_disconnect_existing_viewer(self):
         state = self.state()

@@ -8,14 +8,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from server.schemas import AuthorizationStatus, ComputerSummary, InventoryAccepted, InventoryPayload
-from server.schemas import TechnicianLogin, TechnicianCreate
+from server.schemas import TechnicianLogin, TechnicianCreate, TechnicianUpdate, TicketUpdate
 from server.services.technician_auth import SessionCapacityError
 from server.database.models import ActivationCode, Computer
 from server.provision_agent import ACTIVATION_CODE_TTL_SECONDS, issue_activation_code
@@ -83,6 +83,7 @@ def dashboard_auth(request: Request, authorization: str | None = Header(default=
 @router.post("/api/v1/agents/enroll")
 def enroll_agent(
     request: Request,
+    response: Response,
     session: Session = Depends(get_session),
 ):
     """Exchange the one-time deployment bootstrap token for a per-agent credential."""
@@ -151,6 +152,7 @@ def enroll_agent(
 
     LOGGER.info("Agente enrolled: %s", agent_id)
     audit_event("agent_enrolled", agent_id=agent_id, outcome="success", peer=peer_address(request.client))
+    response.headers["Cache-Control"] = "no-store"
     return {"agent_id": agent_id, "credential": credential}
 
 
@@ -172,15 +174,15 @@ def activate_agent(request: Request, session: Session = Depends(get_session)):
         raise HTTPException(400, "Identidade de agente inválida") from None
 
     now = datetime.now(UTC)
-    consumed = session.execute(delete(ActivationCode).where(
+    workspace_id = session.execute(delete(ActivationCode).where(
         ActivationCode.digest == hash_agent_credential(code), ActivationCode.expires_at > now,
-    ))
-    if consumed.rowcount != 1:
+    ).returning(ActivationCode.workspace_id)).scalar_one_or_none()
+    if workspace_id is None:
         raise HTTPException(401, "Código de ativação inválido ou expirado")
 
     credential = secrets.token_urlsafe(32)
     session.add(Computer(
-        agent_id=agent_id, hostname="PENDING-ACTIVATION",
+        agent_id=agent_id, workspace_id=workspace_id, hostname="PENDING-ACTIVATION",
         last_seen=datetime(1970, 1, 1, tzinfo=UTC), inventory={}, authorization_status="pending",
         agent_credential_hash=hash_agent_credential(credential), agent_credential_revoked=False,
         agent_credential_expires_at=now + timedelta(days=settings.agent_credential_ttl_days),
@@ -199,6 +201,7 @@ def activate_agent(request: Request, session: Session = Depends(get_session)):
 def provision_agent_credential(
     agent_id: str,
     request: Request,
+    response: Response,
     _authorized: None = Depends(dashboard_auth),
     session: Session = Depends(get_session),
 ):
@@ -226,6 +229,7 @@ def provision_agent_credential(
     request.app.state.remote_consent.cancel_for_computer(computer.id,"credential_rotated")
     request.app.state.screen_streams.agent_disconnected(computer.agent_id)
     request.app.state.agent_connections.send_urgent(computer.agent_id,{"type":"session.stop","reason":"channel_unavailable"})
+    response.headers["Cache-Control"] = "no-store"
     return {
         "agent_id": computer.agent_id,
         "credential": credential,
@@ -460,7 +464,7 @@ def create_remote_access_request(
             "expires_in": settings.remote_consent_ttl_seconds,
         },
     ):
-        request.app.state.remote_consent.cancel_for_computer(computer.id, "agent_unavailable")
+        request.app.state.remote_consent.end(consent.request_id, "agent_unavailable")
         raise HTTPException(status_code=409, detail="Não foi possível solicitar confirmação no computador")
     LOGGER.info(
         "remote_access_consent_requested technician=%s computer_id=%s agent_id=%s request_id=%s",
@@ -489,13 +493,31 @@ def cancel_remote_access_request(
     if (consent is None or consent.computer_id != computer_id or consent.principal != technician.username
             or consent.bootstrap != (technician.id == 0)):
         raise HTTPException(status_code=404, detail="Solicitação não encontrada")
-    request.app.state.remote_consent.cancel_for_computer(computer_id, "technician_cancelled")
+    request.app.state.remote_consent.end(request_id, "technician_cancelled")
     audit_event("remote_consent_cancelled", principal=technician.username, computer_id=computer_id, request_id=request_id)
-    request.app.state.screen_streams.agent_disconnected(consent.agent_id)
-    request.app.state.agent_connections.send_urgent(
-        consent.agent_id,
-        {"type": "session.remote_stop", "reason": "technician_cancelled"},
-    )
+    streams = request.app.state.screen_streams
+    connections = request.app.state.agent_connections
+    # Keep the identity check and action together: another viewer may attach
+    # as an earlier session disconnects on a different thread.
+    with streams._lock:
+        viewer = streams.get(consent.agent_id)
+        if viewer is not None and viewer.view_request_id == request_id:
+            streams.agent_disconnected(consent.agent_id)
+            connections.send_urgent(consent.agent_id, {
+                "type": "session.remote_stop", "reason": "technician_cancelled",
+            })
+        elif viewer is not None and viewer.control_request_id == request_id and streams.request_control_stop(viewer):
+            if not connections.send_urgent(consent.agent_id, {"type": "control.stop"}):
+                streams.agent_control_stopped(consent.agent_id, {
+                    "type": "control.stop_ack", "stopped": True, "reason": "agent_disconnected",
+                })
+        else:
+            # Dismiss only this pending/approved prompt on the agent.  A global
+            # stop here would also terminate another technician's session.
+            connections.send(consent.agent_id, {
+                "type": "session.consent_result", "request_id": request_id,
+                "approved": False, "reason": "technician_cancelled",
+            })
     return {"status": "cancelled"}
 
 
@@ -504,9 +526,11 @@ def get_remote_access_request(
     computer_id: int,
     request_id: str,
     request: Request,
+    http_response: Response,
     authorization: str | None = Header(default=None),
     session: Session = Depends(get_session),
 ):
+    http_response.headers["Cache-Control"] = "no-store"
     technician = _technician(request, authorization)
     consent = request.app.state.remote_consent.get(request_id)
     if (consent is None or consent.computer_id != computer_id or consent.principal != technician.username
@@ -515,6 +539,17 @@ def get_remote_access_request(
     computer = session.get(request.app.state.computer_model, computer_id)
     if computer is None:
         raise HTTPException(status_code=404, detail="Computador não encontrado")
+    if consent.mode == "view" and request.headers.get("X-Vyntra-Viewer-Protocol") != "1":
+        # Old tabs put the ticket in the URL, where proxy logs may record it.
+        # Their existing UI displays the cancellation reason, so refuse to issue
+        # or return a ticket and tell the operator to refresh the whole page.
+        if consent.status in {"pending", "approved"}:
+            request.app.state.remote_consent.end(request_id, "viewer_update_required")
+            request.app.state.agent_connections.send(consent.agent_id, {
+                "type": "session.consent_result", "request_id": request_id,
+                "approved": False, "reason": "viewer_update_required",
+            })
+        return {"status": "cancelled", "reason": "Painel desatualizado. Recarregue a página e solicite acesso novamente."}
     if consent.status == "approved" and consent.ticket is None:
         if consent.mode != "view":
             pass
@@ -683,7 +718,7 @@ def _tech_id(request: Request, authorization: str | None) -> int | None:
     return request.app.state.technician_sessions.get(token)
 
 @router.post("/api/v1/auth/login")
-def technician_login(payload: TechnicianLogin, request: Request, session: Session = Depends(get_session)):
+def technician_login(payload: TechnicianLogin, request: Request, response: Response, session: Session = Depends(get_session)):
     settings = request.app.state.settings
     key = f"technician-login:{peer_address(request.client)}"
     if not request.app.state.rate_limiter.allow(key, limit=settings.auth_failures_per_window, window_seconds=settings.rate_limit_window_seconds):
@@ -701,6 +736,7 @@ def technician_login(payload: TechnicianLogin, request: Request, session: Sessio
     except SessionCapacityError:
         raise HTTPException(status_code=429, detail="Limite de sessões ativas atingido") from None
     audit_event("technician_login", principal=technician.username, technician_id=technician.id, outcome="success")
+    response.headers["Cache-Control"] = "no-store"
     return {"token": token, "expires_in": request.app.state.technician_sessions._ttl_seconds, "technician": {"id": technician.id, "username": technician.username, "display_name": technician.display_name, "role": technician.role}}
 
 @router.get("/api/v1/admin/technicians")
@@ -737,6 +773,31 @@ def create_technician(payload: TechnicianCreate, request: Request, authorization
     session.refresh(technician)
     audit_event("technician_created",principal=operator.username,principal_type="bootstrap" if operator.id == 0 else "technician",technician_id=technician.id)
     return {"id": technician.id, "username": technician.username, "display_name": technician.display_name, "authorized": technician.authorized, "role": technician.role}
+
+@router.patch("/api/v1/admin/technicians/{technician_id}")
+def update_technician(technician_id: int, payload: TechnicianUpdate, request: Request, authorization: str | None = Header(default=None), session: Session = Depends(get_session)):
+    operator = _require_admin(request, authorization)
+    technician = session.get(Technician, technician_id)
+    if technician is None:
+        raise HTTPException(404, "Técnico não encontrado")
+    if operator.id == technician.id and not payload.authorized:
+        raise HTTPException(400, "Não é possível revogar sua própria conta")
+    password = payload.password.get_secret_value() if payload.password is not None else None
+    if password is not None and not 10 <= len(password) <= 1024:
+        raise HTTPException(400, "A senha deve ter entre 10 e 1024 caracteres")
+    technician.display_name = payload.display_name
+    technician.authorized = payload.authorized
+    if password is not None:
+        technician.password_hash = hash_password(password)
+    session.commit()
+    if password is not None or not technician.authorized:
+        request.app.state.technician_sessions.revoke_technician(technician.id)
+        for agent_id in request.app.state.remote_consent.cancel_principal(technician.username):
+            request.app.state.screen_streams.agent_disconnected(agent_id)
+            request.app.state.agent_connections.send_urgent(agent_id, {"type": "session.remote_stop", "reason": "technician_updated"})
+    audit_event("technician_updated", principal=operator.username, technician_id=technician.id)
+    return {"id": technician.id, "username": technician.username, "display_name": technician.display_name, "authorized": technician.authorized, "role": technician.role}
+
 
 @router.post("/api/v1/admin/technicians/{technician_id}/revoke")
 def revoke_technician(technician_id: int, request: Request, authorization: str | None = Header(default=None), session: Session = Depends(get_session)):
@@ -811,8 +872,13 @@ def create_ticket(request: Request, title: str, description: str, computer_id: i
     return {"id":row.id,"status":row.status}
 
 @router.patch("/api/v1/admin/tickets/{ticket_id}")
-def update_ticket(ticket_id: int, request: Request, status: str, authorization: str | None = Header(default=None), session: Session = Depends(get_session)):
+def update_ticket(ticket_id: int, request: Request, status: str | None = None, payload: TicketUpdate | None = None, authorization: str | None = Header(default=None), session: Session = Depends(get_session)):
     _technician(request, authorization); row=session.get(Ticket,ticket_id)
     if not row: raise HTTPException(status_code=404, detail="Chamado não encontrado")
+    if payload is not None:
+        row.title = payload.title
+        row.description = payload.description
+        row.priority = payload.priority
+        status = payload.status
     if status not in {"open","in_progress","waiting","resolved","closed"}: raise HTTPException(status_code=400, detail="Status inválido")
     row.status=status; row.updated_at=datetime.now(UTC); session.commit(); return {"id":row.id,"status":row.status}

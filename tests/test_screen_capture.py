@@ -168,6 +168,11 @@ class ScreenCaptureLifecycleTests(unittest.TestCase):
             OSError("connection lost"),
         ]
         connection = self._fake_websocket(messages)
+        def assert_stopped_before_transport_close(*args):
+            self.assertEqual(capture.close_count, 1)
+            self.assertEqual(remote_input.stop_count, 1)
+            return False
+        connection.__exit__.side_effect = assert_stopped_before_transport_close
         with self.assertRaises(RuntimeError):
             self._run_session(connection, MagicMock(return_value=capture), Event(), remote_input)
         self.assertEqual(capture.close_count, 1)
@@ -206,6 +211,38 @@ class ScreenCaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(capture.close_count, 1)
         self.assertIn("control.stop_ack", [message["type"] for message in sent])
         self.assertEqual(sent[-1]["type"], "disconnect")
+
+    def test_control_stop_does_not_acknowledge_stuck_native_input(self):
+        from threading import Event
+        from agent.connection_diagnostics import ConnectionFailure
+
+        entered, release = Event(), Event()
+        backend = MagicMock()
+        backend.moveTo.side_effect = lambda *_: (entered.set(), release.wait())
+        controller = RemoteInputController(backend=backend)
+        capture = FakeScreenCapture()
+        messages = [
+            '{"type":"hello_ack","agent_id":"agent-1","heartbeat_interval":1}',
+            '{"type":"screen.start","max_fps":1}',
+            '{"type":"control.start"}',
+            '{"type":"control.stop"}',
+        ]
+        def on_send(message):
+            if message["type"] == "control.start_ack":
+                controller.apply({"type":"control.input", "action":"pointer.move", "x":0.5, "y":0.5})
+                self.assertTrue(entered.wait(1))
+        connection = self._fake_websocket(messages, on_send)
+        try:
+            with patch("agent.remote_input.STOP_WAIT_SECONDS", 0.05):
+                with self.assertRaises(ConnectionFailure):
+                    self._run_session(connection, MagicMock(return_value=capture), Event(), controller)
+            sent = [json.loads(call.args[0])["type"] for call in connection.send.call_args_list]
+            self.assertNotIn("control.stop_ack", sent)
+            self.assertNotIn("screen.stop_ack", sent)
+            self.assertEqual(capture.close_count, 1)
+        finally:
+            release.set()
+            controller.stop()
 
     def test_control_runs_alongside_capture_and_stop_releases_backend(self):
         class FakeRemoteInput:
@@ -294,7 +331,8 @@ class ScreenCaptureLifecycleTests(unittest.TestCase):
             "accepted": False,
             "reason": "input_unavailable",
         })
-        self.assertIn("No module named 'pyautogui'", "\n".join(captured_logs.output))
+        self.assertIn("ModuleNotFoundError", "\n".join(captured_logs.output))
+        self.assertNotIn("No module named 'pyautogui'", "\n".join(captured_logs.output))
 
     def test_slow_os_input_does_not_pause_screen_capture(self):
         input_started = Event()

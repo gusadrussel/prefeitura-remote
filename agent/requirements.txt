@@ -3,3 +3,4 @@ websockets>=13,<18
 mss>=9,<11
 Pillow>=10,<13
 PyAutoGUI>=0.9.54,<1
+cryptography>=43,<47

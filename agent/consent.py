@@ -104,6 +104,7 @@ class ConsentController:
     @staticmethod
     def _position_top_center(root, width: int, height: int, top: int = 24) -> None:
         root.update_idletasks()
+        width = max(width, root.winfo_reqwidth())
         screen_width = root.winfo_screenwidth()
         x = max(8, (screen_width - width) // 2)
         root.geometry(f"{width}x{max(height, root.winfo_reqheight())}+{x}+{top}")
@@ -199,8 +200,10 @@ class ConsentController:
 
             self._position_top_center(root, 500, 195, 190 if mode == "control" else 22)
             deadline = time.monotonic() + expires_in
+            compact = False
 
             def tick() -> None:
+                nonlocal compact
                 if self._stop_ui.is_set():
                     destroy()
                     return
@@ -211,8 +214,20 @@ class ConsentController:
                         reject()
                         return
                 elif self.is_active(mode):
-                    title.config(text="Vyntra · Controle remoto ativo" if mode == "control" else "Vyntra · Visualização remota ativa")
-                    message.config(text=f"{technician_name}, da TI, tem sua autorização nesta sessão.")
+                    if not compact:
+                        # Keep the session indicator and stop action visible while
+                        # returning most of the screen to the local user.
+                        message.pack_forget()
+                        countdown.pack_forget()
+                        title.pack_forget()
+                        buttons.pack_forget()
+                        card.config(padx=10, pady=5)
+                        title.config(text="Vyntra · Controle autorizado" if mode == "control" else
+                                     "Vyntra · Visualização autorizada", font=("Segoe UI", 9, "bold"))
+                        title.pack(side="left", anchor="w", padx=(0, 10))
+                        buttons.pack(side="right")
+                        self._position_top_center(root, 380, 50, 110 if mode == "control" else 22)
+                        compact = True
                 elif time.monotonic() >= deadline:
                     user_stop()
                     return

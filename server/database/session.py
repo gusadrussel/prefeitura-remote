@@ -66,6 +66,7 @@ def initialize_schema(engine):
         _migrate_computer_display_name(connection)
         _migrate_agent_credential_expiry(connection)
         _migrate_technician_role(connection)
+        _migrate_single_workspace(connection)
         verify_schema(connection)
 
 
@@ -78,6 +79,10 @@ def verify_schema(engine):
         columns = {column["name"] for column in inspector.get_columns(table.name)}
         if not set(table.columns.keys()) <= columns:
             raise SchemaNotReadyError("Esquema desatualizado: migração administrativa necessária")
+    for table, name in (("computers", "computer_single_workspace"),
+                        ("activation_codes", "activation_single_workspace")):
+        if name not in {item.get("name") for item in inspector.get_check_constraints(table)}:
+            raise SchemaNotReadyError("Restrição do espaço único ausente; migração administrativa necessária")
     authorization = next(c for c in inspector.get_columns("computers") if c["name"] == "authorization_status")
     if "authorized" in str(authorization.get("default", "")).lower():
         if MIGRATION_TABLE not in tables:
@@ -201,3 +206,19 @@ def _migrate_technician_role(engine) -> None:
         columns = {column["name"] for column in inspect(connection).get_columns("technicians")}
         if "role" not in columns:
             connection.execute(text("ALTER TABLE technicians ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'technician'"))
+
+
+def _migrate_single_workspace(engine) -> None:
+    """Tag existing data while preventing a second, unisolated workspace."""
+    with _migration_connection(engine) as connection:
+        inspector = inspect(connection)
+        for table, name in (("computers", "computer_single_workspace"),
+                            ("activation_codes", "activation_single_workspace")):
+            if table not in inspector.get_table_names():
+                continue
+            columns = {column["name"] for column in inspector.get_columns(table)}
+            if "workspace_id" not in columns:
+                connection.execute(text(
+                    f"ALTER TABLE {table} ADD COLUMN workspace_id VARCHAR(36) "
+                    f"NOT NULL DEFAULT 'default' CONSTRAINT {name} CHECK (workspace_id = 'default')"
+                ))

@@ -51,7 +51,8 @@ class AgentIdentityAndTransportTests(unittest.TestCase):
                                  interval_seconds=300,machine_id_file=Path("not-used"),enrollment_token=None)
         with patch("agent.agent.load_config",return_value=config),patch("agent.agent.get_agent_id",return_value="synthetic"), \
              patch("agent.agent.collect_inventory",return_value={"system":{"hostname":"SYNTHETIC"}}) as collect, \
-             patch("agent.agent.ClientApp") as ui,patch("agent.agent.time.sleep"), \
+             patch("agent.agent.ClientApp") as ui,patch("agent.agent.time.monotonic", side_effect=[1000, 1400, 1400]), \
+             patch("agent.agent.time.sleep"), \
              patch("agent.agent.send_inventory",side_effect=[RuntimeError("simulated offline"),None]) as send, \
              patch("agent.agent.run_websocket_session",side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):

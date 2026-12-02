@@ -1,11 +1,27 @@
 import unittest
 from pathlib import Path
+from fastapi.testclient import TestClient
+from server.config import Settings
+from server.main import create_app
 
 
 DASHBOARD_SCRIPT = Path(__file__).resolve().parents[1] / "dashboard" / "js" / "dashboard.js"
 
 
 class DashboardFullscreenTests(unittest.TestCase):
+    def test_dashboard_assets_are_not_cached_and_script_is_versioned(self):
+        app = create_app(Settings(database_url="sqlite://", agent_token="", dashboard_token=""),
+                         initialize_database=False)
+        with TestClient(app) as client:
+            page = client.get("/")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.headers.get("cache-control"), "no-store")
+            self.assertIn('/dashboard/js/dashboard.js?v=viewer-protocol-1', page.text)
+            for path in ("/dashboard/index.html", "/dashboard/js/dashboard.js?v=viewer-protocol-1"):
+                response = client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers.get("cache-control"), "no-store")
+
     def test_fullscreen_state_is_independent_from_remote_control(self):
         source = DASHBOARD_SCRIPT.read_text(encoding="utf-8")
         handler_start = source.index("async function toggleScreenFullscreen()")

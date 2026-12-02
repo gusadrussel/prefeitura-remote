@@ -228,7 +228,10 @@ async def agent_channel(websocket: WebSocket, agent_id: str) -> None:
             await _close_policy(websocket, "Handshake hello inválido")
             return
 
-        # Recheck after hello so a concurrent revocation cannot create an active session.
+        # Both the credential and authorization can change while awaiting hello.
+        if not await run_in_threadpool(_credential_is_valid, websocket, agent_id):
+            await _close_policy(websocket, "Credencial do agente inválida")
+            return
         computer = await run_in_threadpool(_find_authorized_computer, websocket, agent_id)
         if computer is None:
             await _close_policy(websocket, "Agente não autorizado")
@@ -266,6 +269,16 @@ async def agent_channel(websocket: WebSocket, agent_id: str) -> None:
 
             if command_task in done:
                 command = command_task.result()
+                # A rotated credential must not receive later commands while the
+                # old socket waits for its next heartbeat. Stop local access first.
+                if (not await run_in_threadpool(_credential_is_valid, websocket, agent_id)
+                        or await run_in_threadpool(_find_authorized_computer, websocket, agent_id) is None):
+                    stop = command if command.get("type") == "session.stop" else {
+                        "type": "session.stop", "reason": "authorization_revoked"
+                    }
+                    await websocket.send_json(stop)
+                    await _close_policy(websocket, "Credencial ou autorização do agente inválida")
+                    break
                 await websocket.send_json(command)
                 command_task = asyncio.create_task(connection.outbound.get())
 
@@ -292,6 +305,12 @@ async def agent_channel(websocket: WebSocket, agent_id: str) -> None:
                     break
                 await run_in_threadpool(_save_chat, websocket, computer.id, message['message'])
             elif message_type == "session.consent_response":
+                # Offline credential rotation does not enqueue an urgent stop.
+                # Never accept consent from a socket authenticated by the old key.
+                if (not await run_in_threadpool(_credential_is_valid, websocket, agent_id)
+                        or await run_in_threadpool(_find_authorized_computer, websocket, agent_id) is None):
+                    await _close_policy(websocket, "Credencial ou autorização do agente inválida")
+                    break
                 if (
                     set(message) != {"type", "request_id", "accepted"}
                     or not isinstance(message["request_id"], str)
@@ -399,6 +418,7 @@ async def agent_channel(websocket: WebSocket, agent_id: str) -> None:
                         screen_streams.publish_frame(agent_id, message)
                     else:
                         registry.send_urgent(agent_id, {"type":"screen.stop"})
+
                         screen_streams.agent_disconnected(agent_id)
                 elif viewer is None or viewer.state == "idle":
                     registry.send(agent_id, {"type": "screen.stop"})

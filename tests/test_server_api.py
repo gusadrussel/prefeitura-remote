@@ -96,6 +96,7 @@ class InventoryApiTests(unittest.TestCase):
         agent_id = "e4e4e4e4-1111-4222-8333-123456789abc"
         headers = {"X-Prefeitura-Enrollment":"test-enrollment", "X-Prefeitura-Agent-Id":agent_id}
         response = self.client.post("/api/v1/agents/enroll", headers=headers)
+        self.assertEqual(response.headers.get("cache-control"), "no-store")
         self.assertEqual(response.status_code, 200)
         credential = response.json()["credential"]
         self.assertEqual(self.client.post("/api/v1/agents/enroll",headers=headers).status_code,409)
@@ -158,6 +159,7 @@ class InventoryApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/v1/admin/technicians", json=account, headers=headers).status_code, 200)
         login = self.client.post("/api/v1/auth/login", json={"username": account["username"], "password": account["password"]})
         self.assertEqual(login.status_code, 200)
+        self.assertEqual(login.headers.get("cache-control"), "no-store")
         self.assertEqual(self.client.get(path, headers={"Authorization": "Bearer " + login.json()["token"]}).status_code, 403)
 
         streams = self.app.state.screen_streams
@@ -363,6 +365,7 @@ class InventoryApiTests(unittest.TestCase):
             headers=dashboard_headers,
         )
         self.assertEqual(issued.status_code, 200)
+        self.assertEqual(issued.headers.get("cache-control"), "no-store")
         data = issued.json()
         self.assertEqual(data["agent_id"], agent_id)
         self.assertTrue(data["credential"])

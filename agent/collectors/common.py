@@ -12,14 +12,16 @@ def powershell_json(script: str) -> Any:
         return None
     try:
         result = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+            [executable, "-NoProfile", "-NonInteractive", "-Command",
+             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=True,
             timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return json.loads(result.stdout) if result.stdout.strip() else None
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, UnicodeError):
         return None
 
 

@@ -84,7 +84,8 @@ class AuthorizationMigrationTests(unittest.TestCase):
                 )
                 with self.assertRaises(WebSocketDisconnect):
                     with client.websocket_connect(
-                        f"ws://127.0.0.1/ws/admin/computers/1/screen?ticket={ticket}"
+                        "ws://127.0.0.1/ws/admin/computers/1/screen",
+                        subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"],
                     ):
                         pass
                 self.assertIsNone(

@@ -23,6 +23,30 @@ from server.provision_agent import provision_agent, revoke_agent_credential
 
 
 class ScreenApiTests(unittest.TestCase):
+    def test_old_dashboard_is_told_to_reload_without_receiving_ticket(self):
+        agent_id, computer_id = self._register("authorized")
+        with self._agent_socket(agent_id) as agent:
+            agent.send_json({"type": "hello", "agent_id": agent_id})
+            self.assertEqual(agent.receive_json()["type"], "hello_ack")
+            response = self._issue_consent_request(computer_id)
+            request_id = response.json()["request_id"]
+            self.assertEqual(agent.receive_json()["type"], "session.consent_request")
+            agent.send_json({"type": "session.consent_response", "request_id": request_id, "accepted": True})
+            self.assertTrue(agent.receive_json()["approved"])
+            old_headers = {"Authorization": "Bearer dashboard-screen-token"}
+            response = self.client.get(
+                f"/api/v1/admin/computers/{computer_id}/screen/access-request/{request_id}",
+                headers=old_headers,
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["status"], "cancelled")
+            self.assertIn("Recarregue a página", response.json()["reason"])
+            self.assertNotIn("ticket", response.json())
+            self.assertIsNone(self.app.state.remote_consent.get(request_id).ticket)
+            cancelled = agent.receive_json()
+            self.assertEqual(cancelled["type"], "session.consent_result")
+            self.assertFalse(cancelled["approved"])
+
     def test_account_named_dashboard_admin_cannot_take_bootstrap_consent(self):
         payload = {"username":"dashboard-admin","display_name":"Test","password":"only-test-password"}
         self.assertEqual(self.client.post('/api/v1/admin/technicians',json=payload,headers=self.dashboard_headers).status_code,200)
@@ -86,7 +110,7 @@ class ScreenApiTests(unittest.TestCase):
         self.app = create_app(self.settings)
         self.client = TestClient(self.app, client=("127.0.0.1", 50000))
         self.client.__enter__()
-        self.dashboard_headers = {"Authorization": "Bearer dashboard-screen-token"}
+        self.dashboard_headers = {"Authorization": "Bearer dashboard-screen-token", "X-Vyntra-Viewer-Protocol": "1"}
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
@@ -178,12 +202,19 @@ class ScreenApiTests(unittest.TestCase):
         self.assertEqual(agent_socket.receive_json()["type"], "session.consent_request")
         agent_socket.send_json({"type":"session.consent_response", "request_id":request_id, "accepted":accepted})
         self.assertEqual(agent_socket.receive_json()["approved"], accepted)
-        return self.client.get(f"/api/v1/admin/computers/{computer_id}/screen/access-request/{request_id}", headers=self.dashboard_headers).json()
+        result = self.client.get(f"/api/v1/admin/computers/{computer_id}/screen/access-request/{request_id}",
+                                 headers={**self.dashboard_headers, "X-Vyntra-Viewer-Protocol": "1"})
+        self.assertEqual(result.headers.get("cache-control"), "no-store")
+        return result.json()
 
     @contextmanager
     def _consented_view(self, agent_socket, computer_id):
         approved = self._approve_over_channel(agent_socket, computer_id)
-        with self.client.websocket_connect(f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={approved['ticket']}") as viewer:
+        with self.client.websocket_connect(
+            f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+            subprotocols=["vyntra-screen-v1", f"ticket.{approved['ticket']}"],
+        ) as viewer:
+            self.assertEqual(viewer.accepted_subprotocol, "vyntra-screen-v1")
             viewer.send_json({"type":"screen.start"})
             self.assertEqual(agent_socket.receive_json()["type"], "screen.start")
             agent_socket.send_json({"type":"screen.start_ack","accepted":True,"width":640,"height":360,
@@ -227,8 +258,44 @@ class ScreenApiTests(unittest.TestCase):
         self.app.state.agent_connections.connect(agent_id, computer_id)
         ticket, _ = self.app.state.screen_streams.issue_ticket(agent_id, computer_id)
         with self.assertRaises(WebSocketDisconnect):
-            with self.client.websocket_connect(f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={ticket}"):
+            with self.client.websocket_connect(
+                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+                subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"],
+            ):
                 pass
+
+    def test_viewer_ticket_requires_protocol_and_is_single_use(self):
+        agent_id, computer_id = self._register("authorized")
+        self.app.state.agent_connections.connect(agent_id, computer_id)
+        ticket = self._issue_ticket(computer_id).json()["ticket"]
+        path = f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen"
+        protocols = ["vyntra-screen-v1", f"ticket.{ticket}"]
+
+        # Query-based clients are rejected, and a malformed protocol cannot
+        # consume a valid ticket. Do not include ticket values in assertions.
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(path + "?ticket=redacted"):
+                pass
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(path, subprotocols=["vyntra-screen-v1"]):
+                pass
+        with self.client.websocket_connect(path, subprotocols=protocols) as viewer:
+            self.assertEqual(viewer.accepted_subprotocol, "vyntra-screen-v1")
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(path, subprotocols=protocols):
+                pass
+
+    def test_query_ticket_is_rejected_even_with_valid_protocol(self):
+        agent_id, computer_id = self._register("authorized")
+        self.app.state.agent_connections.connect(agent_id, computer_id)
+        ticket = self._issue_ticket(computer_id).json()["ticket"]
+        path = f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen"
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(
+                path + "?ticket=redacted", subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"]
+            ):
+                pass
+        self.assertEqual(self.app.state.screen_streams.consume_ticket(ticket, computer_id), agent_id)
 
     def test_technician_revocation_terminates_active_consented_view(self):
         created = self.client.post("/api/v1/admin/technicians", headers=self.dashboard_headers,
@@ -374,7 +441,8 @@ class ScreenApiTests(unittest.TestCase):
 
         with self.assertRaises(WebSocketDisconnect):
             with self.client.websocket_connect(
-                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={ticket}"
+                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+                subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"],
             ):
                 pass
 
@@ -424,7 +492,8 @@ class ScreenApiTests(unittest.TestCase):
         first_ticket = self._issue_ticket(computer_id)
         self.assertEqual(first_ticket.status_code, 200)
         with self.client.websocket_connect(
-            f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={first_ticket.json()['ticket']}"
+            f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+            subprotocols=["vyntra-screen-v1", f"ticket.{first_ticket.json()['ticket']}"],
         ) as viewer_socket:
             viewer_socket.close()
 
@@ -432,7 +501,8 @@ class ScreenApiTests(unittest.TestCase):
         self.assertEqual(second_ticket.status_code, 200)
         with self.assertRaises(WebSocketDisconnect):
             with self.client.websocket_connect(
-                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={second_ticket.json()['ticket']}"
+                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+                subprotocols=["vyntra-screen-v1", f"ticket.{second_ticket.json()['ticket']}"],
             ):
                 pass
 
@@ -479,7 +549,8 @@ class ScreenApiTests(unittest.TestCase):
             self.assertEqual(ticket_response.status_code, 200)
             ticket = ticket_response.json()["ticket"]
             with self.client.websocket_connect(
-                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={ticket}"
+                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+                subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"],
             ) as viewer_socket:
                 viewer_socket.send_json({"type": "control.start"})
                 refused = viewer_socket.receive_json()
@@ -504,7 +575,8 @@ class ScreenApiTests(unittest.TestCase):
             self.assertEqual(ticket_response.status_code, 200)
             ticket = ticket_response.json()["ticket"]
             with self.client.websocket_connect(
-                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={ticket}"
+                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+                subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"],
             ) as viewer_socket:
                 viewer_socket.send_json({"type": "screen.start"})
                 self.assertEqual(agent_socket.receive_json()["type"], "screen.start")
@@ -551,8 +623,9 @@ class ScreenApiTests(unittest.TestCase):
                     agent_socket.receive_json(),
                     {"type": "session.stop", "reason": "authorization_revoked"},
                 )
-                agent_socket.send_json({"type": "disconnect"})
-                self.assertEqual(agent_socket.receive_json()["type"], "disconnect_ack")
+                with self.assertRaises(WebSocketDisconnect) as closed:
+                    agent_socket.receive_json()
+                self.assertEqual(closed.exception.code, 1008)
                 with self.assertRaises(WebSocketDisconnect):
                     viewer_socket.receive_json()
 
@@ -566,7 +639,8 @@ class ScreenApiTests(unittest.TestCase):
             self.assertEqual(ticket_response.status_code, 200)
             ticket = ticket_response.json()["ticket"]
             with self.client.websocket_connect(
-                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen?ticket={ticket}"
+                f"ws://127.0.0.1/ws/admin/computers/{computer_id}/screen",
+                subprotocols=["vyntra-screen-v1", f"ticket.{ticket}"],
             ) as viewer_socket:
                 viewer_socket.send_json({"type": "screen.start"})
                 self.assertEqual(agent_socket.receive_json()["type"], "screen.start")

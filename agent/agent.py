@@ -20,6 +20,7 @@ if __package__ in {None, ""}:
 
 from agent.config import default_config_file, load_config
 from agent.connection import RECONNECT_DELAY_SECONDS, run_websocket_session, validate_server_url
+from agent.connection_diagnostics import ConnectionFailure, safe_traceback
 from agent.inventory import collect_inventory
 from agent.client_app import ClientApp
 from agent.http_transport import open_agent_request
@@ -75,7 +76,7 @@ def get_agent_id(path: Path) -> str:
         raise RuntimeError(f"Não foi possível ler o identificador do agente: {path}") from exc
 
 
-def send_inventory(server_url: str, token: str, inventory: dict) -> None:
+def send_inventory(server_url: str, token: str, inventory: dict) -> str | None:
     endpoint = _validate_server_url(server_url) + "/api/v1/inventory"
     payload = json.dumps(inventory, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
@@ -87,11 +88,34 @@ def send_inventory(server_url: str, token: str, inventory: dict) -> None:
     try:
         with open_agent_request(request, timeout=20) as response:
             if response.status not in {200, 201}:
-                raise RuntimeError(f"Servidor retornou HTTP {response.status}")
-    except (urllib.error.URLError, TimeoutError) as exc:
-        if isinstance(exc,urllib.error.HTTPError):
-            exc.close()
-        raise RuntimeError(f"Falha ao enviar inventário: {exc}") from exc
+                raise ConnectionFailure("inventario.http", f"Resposta inesperada HTTP {response.status}")
+            raw = response.read(4097)
+            if not raw:
+                return None
+            if len(raw) > 4096:
+                raise ConnectionFailure("inventario.resposta", "Resposta de inventário excede o limite")
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ConnectionFailure("inventario.resposta", "Resposta de inventário inválida")
+            state = result.get("authorization_status")
+            return state if state in ("pending", "authorized", "revoked") else None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        hint = {
+            401: "credencial recusada, expirada, revogada ou sem vínculo com o ID",
+            403: "envio de inventário proibido",
+            404: "rota de inventário indisponível",
+            422: "inventário rejeitado pelo esquema do servidor",
+            429: "limite de requisições atingido",
+            503: "autenticação ou armazenamento do servidor indisponível",
+        }.get(exc.code, "falha na resposta do servidor")
+        raise ConnectionFailure("inventario.http", f"HTTP {exc.code}: {hint}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        kind = type(cause).__name__
+        raise ConnectionFailure("inventario.transporte", f"Falha HTTPS ({kind})") from exc
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise ConnectionFailure("inventario.resposta", "Resposta de inventário não é JSON válido") from exc
 
 
 def enroll_agent(server_url: str, agent_id: str, enrollment_token: str) -> str:
@@ -218,8 +242,9 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
 
         last_inventory_sent = None
         pending_inventory = None
-        pending_collected_at = 0.0
+        last_collection_attempt = None
         reconnect_attempt = 0
+        authorization_state = None
         client_app = ClientApp(agent_id, config.server_url)
         managed_session = config_override is not None and not once
         if managed_session and not client_app.start({}):
@@ -228,19 +253,29 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
             return 1
 
         def send_inventory_update() -> None:
-            nonlocal last_inventory_sent, pending_inventory, pending_collected_at
-            if pending_inventory is None or time.monotonic()-pending_collected_at >= config.interval_seconds:
-                pending_inventory = collect_inventory(agent_id)
-                pending_collected_at = time.monotonic()
+            nonlocal last_inventory_sent, pending_inventory, last_collection_attempt, authorization_state
+            now = time.monotonic()
+            if pending_inventory is None:
+                if last_collection_attempt is not None and now - last_collection_attempt < config.interval_seconds:
+                    return
+                last_collection_attempt = now
+                try:
+                    pending_inventory = collect_inventory(agent_id)
+                except (RuntimeError, OSError, ValueError) as error:
+                    raise ConnectionFailure("inventario.coleta", "Falha na coleta local") from error
                 if not managed_session:
                     client_app.start(pending_inventory)
                 if print_json and sys.stdout is not None:
                     print(json.dumps(pending_inventory, ensure_ascii=False, indent=2))
             inventory = pending_inventory
             client_app.update(inventory, "")
-            send_inventory(config.server_url or "", config.token or "", inventory)
+            authorization = send_inventory(config.server_url or "", config.token or "", inventory)
+            if authorization != authorization_state:
+                DIAGNOSTICS.info("Autorização informada pelo inventário: %s", authorization)
+            authorization_state = authorization
             last_inventory_sent = time.monotonic()
-            pending_inventory = None
+            if authorization != "pending":
+                pending_inventory = None
             LOGGER.info("Inventário enviado")
 
         if once:
@@ -251,24 +286,38 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
                 client_app.stop()
 
         def send_inventory_if_due() -> None:
-            if last_inventory_sent is None or time.monotonic() - last_inventory_sent >= config.interval_seconds:
+            interval = min(30, config.interval_seconds) if authorization_state == "pending" else config.interval_seconds
+            if last_inventory_sent is None or time.monotonic() - last_inventory_sent >= interval:
                 send_inventory_update()
 
         try:
             while not (managed_session and client_app.closed.is_set()):
                 try:
                     send_inventory_if_due()
-                    run_websocket_session(
-                        config.server_url, agent_id, config.token or "", config.interval_seconds,
-                        send_inventory_if_due, individual_credential=config.individual_credential,
-                        client_app=client_app, stop_event=client_app.closed if managed_session else None,
-                    )
+                    if authorization_state == "pending":
+                        client_app.status("Aguardando aprovação da TI")
+                    elif authorization_state == "revoked":
+                        client_app.status("Acesso revogado pela TI")
+                    elif last_inventory_sent is not None:
+                        run_websocket_session(
+                            config.server_url, agent_id, config.token or "", config.interval_seconds,
+                            send_inventory_if_due, individual_credential=config.individual_credential,
+                            client_app=client_app, stop_event=client_app.closed if managed_session else None,
+                        )
+                        if managed_session and client_app.closed.is_set():
+                            break
+                        client_app.status("Canal desconectado — tentando reconectar")
                     reconnect_attempt = 0
-                except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                    LOGGER.warning("Conexão indisponível; tentativa será repetida (%s)",type(error).__name__)
-                    DIAGNOSTICS.warning("Reconexão após falha tipo=%s", type(error).__name__)
-                client_app.status("Canal desconectado — tentando reconectar")
-                delay = reconnect_delay(reconnect_attempt)
+                except (OSError, RuntimeError, ValueError) as error:
+                    stage = error.stage if isinstance(error, ConnectionFailure) else "canal.execucao"
+                    reason = error.reason if isinstance(error, ConnectionFailure) else type(error).__name__
+                    DIAGNOSTICS.warning("Falha de conexão etapa=%s causa=%s\nTraceback (sem dados de requisição):\n%s",
+                                        stage, reason, safe_traceback(error))
+                    if stage == "inventario.http" and reason.startswith("HTTP 401:"):
+                        client_app.status("Credencial recusada — consulte a TI")
+                    else:
+                        client_app.status("Conexão indisponível — consulte o log")
+                delay = 30 if authorization_state == "pending" else reconnect_delay(reconnect_attempt)
                 if managed_session:
                     client_app.closed.wait(delay)
                 else:
@@ -278,7 +327,8 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
         finally:
             client_app.stop()
     except (OSError, RuntimeError, ValueError) as exc:
-        LOGGER.error("%s", exc)
+        reason = exc.reason if isinstance(exc, ConnectionFailure) else type(exc).__name__
+        DIAGNOSTICS.error("Falha no cliente: %s\n%s", reason, safe_traceback(exc))
         return 1
 
 

@@ -1,0 +1,7 @@
+# Corte do protocolo de visualização
+
+O painel atualizado envia o ticket de uso único no cabeçalho de subprotocolos do WebSocket, e não na URL. O servidor seleciona na resposta apenas o protocolo fixo, sem devolver o ticket. O prazo curto, uso único e consentimento continuam obrigatórios. Cabeçalhos de requisição também podem ser registrados por proxies ou ferramentas de diagnóstico: não registrar nem capturar o valor de `Sec-WebSocket-Protocol` e nunca incluir credenciais nos logs.
+
+O backend atualizado rejeita os pedidos antigos com parâmetros na URL. Publique o painel e o backend do mesmo commit. O HTML e os arquivos do painel são servidos com `Cache-Control: no-store`, e o script tem URL versionada; confirme que proxies também respeitam essa política. Isso não atualiza abas já abertas: antes de usar a visualização após o corte, feche ou recarregue essas abas. Um painel antigo ainda aberto pode enviar um ticket na URL antes de receber a rejeição. Configure o proxy e os logs de acesso para descartar a query string, e trate registros anteriores de acordo com a política de retenção de segredos. Nunca registrar o ticket durante a validação.
+
+No ensaio isolado, confirme um acesso com consentimento, o subprotocolo fixo selecionado, a impossibilidade de reusar o ticket, a rejeição do formato antigo, o encerramento da sessão e o recarregamento do painel. A mudança não implica autorização para alterar produção.

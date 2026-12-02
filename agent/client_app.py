@@ -11,6 +11,8 @@ import sys
 import threading
 from urllib.parse import urlsplit
 
+from agent.connection_diagnostics import safe_traceback
+
 DIAGNOSTICS = logging.getLogger("prefeitura_remote.diagnostics")
 BACKGROUND = "#0B1120"
 SURFACE = "#111827"
@@ -18,6 +20,16 @@ TEXT = "#FFFFFF"
 MUTED = "#94A3B8"
 ACCENT = "#635BFF"
 CONNECTED = "#22C55E"
+
+
+def _report_callback_exception(_kind, error, trace) -> None:
+    DIAGNOSTICS.error("Falha em ação do Vyntra\n%s", safe_traceback(error, trace))
+
+
+def _session_label(status: str, pending: bool, control_stop_unconfirmed: bool) -> str:
+    if control_stop_unconfirmed:
+        return "Encerramento do controle não confirmado"
+    return "Solicitação de acesso pendente" if pending else status
 
 
 def icon_path() -> Path:
@@ -37,6 +49,7 @@ class ClientApp:
         self._started = threading.Event()
         self._shutdown = threading.Event()
         self._ready = False
+        self._control_stop_unconfirmed = False
         self.closed = threading.Event()
         self.end_session = threading.Event()
 
@@ -67,7 +80,14 @@ class ClientApp:
             DIAGNOSTICS.warning("Fila de mensagens da interface cheia")
 
     def session_status(self, status: str, *, active: bool = False) -> None:
+        if self._control_stop_unconfirmed:
+            status = "Encerramento do controle não confirmado"
+            active = False
         self._post("session", (status, active))
+
+    def control_stop_unconfirmed(self) -> None:
+        self._control_stop_unconfirmed = True
+        self.session_status("Encerramento do controle não confirmado")
 
     def request_status(self, pending: bool) -> None:
         self._post("pending", pending)
@@ -88,8 +108,8 @@ class ClientApp:
     def _run(self, inventory: dict) -> None:
         try:
             self._run_window(inventory)
-        except Exception:
-            DIAGNOSTICS.exception("Falha na interface do Vyntra")
+        except Exception as error:
+            DIAGNOSTICS.error("Falha na interface do Vyntra\n%s", safe_traceback(error))
         finally:
             self.closed.set()
             self._started.set()
@@ -106,9 +126,7 @@ class ClientApp:
             root.configure(bg=BACKGROUND)
             root.geometry("505x592")
             root.minsize(455, 560)
-            root.report_callback_exception = lambda kind, error, trace: DIAGNOSTICS.error(
-                "Falha em ação do Vyntra", exc_info=(kind, error, trace)
-            )
+            root.report_callback_exception = _report_callback_exception
             if sys.platform == "win32":
                 root.iconbitmap(default=str(icon_path()))
 
@@ -222,23 +240,30 @@ class ClientApp:
             entry.bind("<Return>", send_chat)
 
             def exit_app():
-                if (active or pending) and not messagebox.askyesno(
-                    "Vyntra", "Sair do Vyntra e encerrar o acesso remoto?", parent=root
+                prompt = ("O encerramento do controle ainda não foi confirmado. Deseja sair do Vyntra?"
+                          if self._control_stop_unconfirmed else
+                          "Sair do Vyntra e encerrar o acesso remoto?")
+                if (active or pending or self._control_stop_unconfirmed) and not messagebox.askyesno(
+                    "Vyntra", prompt, parent=root
                 ):
                     return
                 self.closed.set()
                 self.stop()
 
             def close_window():
-                if active or pending:
+                if self._control_stop_unconfirmed:
+                    exit_app()
+                elif pending:
                     show_window()
                 elif tray and minimize.get():
                     root.withdraw()
+                elif active:
+                    root.iconify()
                 else:
                     exit_app()
 
             def keep_visible(event):
-                if event.widget is root and (active or pending):
+                if event.widget is root and (pending or self._control_stop_unconfirmed):
                     root.after_idle(show_window)
 
             if sys.platform == "win32":
@@ -251,8 +276,8 @@ class ClientApp:
                         ("Encerrar sessão", end if active and not self.end_session.is_set() else None),
                         ("Sair do Vyntra", exit_app),
                     ])
-                except OSError:
-                    DIAGNOSTICS.exception("Bandeja do Vyntra indisponível")
+                except OSError as error:
+                    DIAGNOSTICS.error("Bandeja do Vyntra indisponível\n%s", safe_traceback(error))
                     label(settings, "Bandeja do Windows indisponível", fg=MUTED, size=9).pack(anchor="w")
                 else:
                     minimize_option.pack(anchor="w")
@@ -282,10 +307,10 @@ class ClientApp:
                 if "session" in updates or "pending" in updates:
                     current_session, active = updates.get("session", (current_session, active))
                     pending = updates.get("pending", pending)
-                    session.config(text="Solicitação de acesso pendente" if pending else current_session,
-                                   fg="#fbbf24" if active or pending else TEXT)
+                    session.config(text=_session_label(current_session, pending, self._control_stop_unconfirmed),
+                                   fg="#fbbf24" if active or pending or self._control_stop_unconfirmed else TEXT)
                     end_button.config(state="normal" if active and not self.end_session.is_set() else "disabled")
-                    if active or pending:
+                    if pending or self._control_stop_unconfirmed:
                         show_window()
                 while True:
                     try:

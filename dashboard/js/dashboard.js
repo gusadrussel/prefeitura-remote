@@ -874,14 +874,17 @@
       const poll = async () => {
         if (screenComputerId !== computer.id || screenState !== "consent" || !screenConsentRequestId) return;
         try {
-          const result = await api(`/api/v1/admin/computers/${computer.id}/screen/access-request/${encodeURIComponent(screenConsentRequestId)}`);
+          const result = await api(`/api/v1/admin/computers/${computer.id}/screen/access-request/${encodeURIComponent(screenConsentRequestId)}`, {
+            headers: { "X-Vyntra-Viewer-Protocol": "1" },
+          });
           if (result.status === "approved" && result.ticket) {
             screenConsentRequestId = null;
             screenState = "connecting";
             updateScreenStatus("Acesso aprovado; conectando");
             const protocol = location.protocol === "https:" ? "wss:" : "ws:";
             const socket = new WebSocket(
-              `${protocol}//${location.host}/ws/admin/computers/${computer.id}/screen?ticket=${encodeURIComponent(result.ticket)}`
+              `${protocol}//${location.host}/ws/admin/computers/${computer.id}/screen`,
+              ["vyntra-screen-v1", `ticket.${result.ticket}`]
             );
             screenSocket = socket;
             socket.addEventListener("open", () => {
@@ -1054,12 +1057,18 @@
     const adminTools = document.querySelector("#admin-tools");
     if(!techBox||!ticketBox)return;
     try {
-      const [techs,tickets]=await Promise.all([api('/api/v1/admin/technicians'),api('/api/v1/admin/tickets')]);
+      const [techs,tickets,permission]=await Promise.all([api('/api/v1/admin/technicians'),api('/api/v1/admin/tickets'),fetch('/api/v1/admin/installation-codes', {headers:authHeaders(), cache:'no-store'})]);
       if (session !== installationSession) return;
       adminTools.classList.remove("hidden");
       settingsStatus.classList.add("hidden");
-      techBox.innerHTML=techs.map(t=>`<div class="tool-item"><strong>${escapeHtml(t.display_name)}</strong> · ${escapeHtml(t.username)} ${t.authorized?'':'(revogado)'}</div>`).join('')||'<p>Nenhum técnico cadastrado.</p>';
-      ticketBox.innerHTML=tickets.slice(0,12).map(t=>`<div class="tool-item"><strong>#${t.id} ${escapeHtml(t.title)}</strong><br>${escapeHtml(t.status)} · ${escapeHtml(t.priority)}</div>`).join('')||'<p>Nenhum chamado.</p>';
+      const canManage = permission.ok;
+      document.querySelector('#new-tech-button').classList.toggle('hidden', !canManage);
+      techBox.innerHTML=techs.map(t=>`<div class="tool-item"><strong>${escapeHtml(t.display_name)}</strong> · ${escapeHtml(t.username)} ${t.authorized?'':'(revogado)'} ${canManage ? `<button type="button" data-edit-tech="${t.id}">Editar conta</button>` : ''}</div>`).join('')||'<p>Nenhum técnico cadastrado.</p>';
+      const statuses = {open:'Aberto',in_progress:'Em andamento',waiting:'Aguardando',resolved:'Resolvido',closed:'Fechado'};
+      const priorities = {low:'Baixa',normal:'Normal',high:'Alta',urgent:'Urgente'};
+      ticketBox.innerHTML=tickets.map(t=>`<div class="tool-item"><strong>#${t.id} ${escapeHtml(t.title)}</strong><p>${escapeHtml(t.description)}</p>${escapeHtml(statuses[t.status] || t.status)} · ${escapeHtml(priorities[t.priority] || t.priority)} <button type="button" data-edit-ticket="${t.id}">Editar chamado</button></div>`).join('')||'<p>Nenhum chamado.</p>';
+      techBox.querySelectorAll('[data-edit-tech]').forEach(button => button.addEventListener('click', () => editTechnician(techs.find(t => t.id === Number(button.dataset.editTech)))));
+      ticketBox.querySelectorAll('[data-edit-ticket]').forEach(button => button.addEventListener('click', () => editTicket(tickets.find(t => t.id === Number(button.dataset.editTicket)))));
     } catch (error) {
       if (session !== installationSession) return;
       adminTools.classList.add("hidden");
@@ -1067,6 +1076,47 @@
       settingsStatus.classList.remove("hidden");
     }
   }
+  function editRecord(title, fields, values, save) {
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('aria-label', title);
+    const form = document.createElement('form');
+    form.innerHTML = `<h2>${escapeHtml(title)}</h2>${fields}<p data-error role="alert"></p><button type="submit">Salvar alterações</button> <button type="button" data-cancel>Cancelar</button>`;
+    for (const [name, value] of Object.entries(values)) {
+      const input = form.elements.namedItem(name);
+      if (input) input.value = String(value);
+    }
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      const submit = form.querySelector('[type=submit]');
+      submit.disabled = true;
+      try {
+        await save(Object.fromEntries(new FormData(form)));
+        dialog.close();
+        await loadAdminTools();
+      } catch (error) {
+        form.querySelector('[data-error]').textContent = error.message;
+      } finally { submit.disabled = false; }
+    });
+    form.querySelector('[data-cancel]').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => { form.reset(); dialog.remove(); }, {once:true});
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function editTechnician(technician) {
+    editRecord(`Editar conta: ${technician.username}`, '<p><label>Nome <input name="display_name" required maxlength="160"></label></p><p><label>Nova senha (deixe em branco para manter) <input name="password" type="password" minlength="10" maxlength="1024" autocomplete="new-password"></label></p><p><label>Acesso <select name="authorized"><option value="true">Ativo</option><option value="false">Revogado</option></select></label></p>', technician, async data => {
+      data.authorized = data.authorized === 'true';
+      if (!data.password) delete data.password;
+      await api(`/api/v1/admin/technicians/${technician.id}`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    });
+  }
+
+  function editTicket(ticket) {
+    editRecord(`Editar chamado #${ticket.id}`, '<p><label>Título <input name="title" required maxlength="200"></label></p><p><label>Descrição <textarea name="description" required maxlength="20000" rows="6"></textarea></label></p><p><label>Status <select name="status"><option value="open">Aberto</option><option value="in_progress">Em andamento</option><option value="waiting">Aguardando</option><option value="resolved">Resolvido</option><option value="closed">Fechado</option></select></label></p><p><label>Prioridade <select name="priority"><option value="low">Baixa</option><option value="normal">Normal</option><option value="high">Alta</option><option value="urgent">Urgente</option></select></label></p>', ticket, data => api(`/api/v1/admin/tickets/${ticket.id}`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)}));
+  }
+
   function requestTechnicianAccount() {
     return new Promise((resolve) => {
       const dialog = document.createElement('dialog');

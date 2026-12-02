@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import logging
+import re
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -20,6 +21,26 @@ from server.services.audit import audit_available
 
 LOGGER = logging.getLogger("prefeitura_remote.screen")
 screen_router = APIRouter()
+SCREEN_PROTOCOL = "vyntra-screen-v1"
+TICKET_PROTOCOL_PREFIX = "ticket."
+
+
+def _viewer_ticket(websocket: WebSocket) -> str | None:
+    """Read the one-use ticket from the offered protocols, never the URL.
+
+    Only the fixed protocol is selected in the handshake response. The ticket
+    remains a secret and must not be logged by HTTP-header logging middleware.
+    """
+    if websocket.scope.get("query_string"):
+        return None
+    protocols = websocket.scope.get("subprotocols", [])
+    if len(protocols) != 2 or protocols[0] != SCREEN_PROTOCOL:
+        return None
+    credential = protocols[1]
+    if not credential.startswith(TICKET_PROTOCOL_PREFIX):
+        return None
+    ticket = credential[len(TICKET_PROTOCOL_PREFIX):]
+    return ticket if re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket) else None
 
 
 def _is_authorized(websocket: WebSocket, computer_id: int, agent_id: str) -> bool:
@@ -92,7 +113,10 @@ async def screen_viewer(websocket: WebSocket, computer_id: int) -> None:
         await _close(websocket,1013,'Auditoria indisponível')
         return
 
-    ticket = websocket.query_params.get("ticket", "")
+    ticket = _viewer_ticket(websocket)
+    if ticket is None:
+        await _close(websocket, 1008, "Ticket de visualização inválido ou expirado")
+        return
     streams = websocket.app.state.screen_streams
     agent_connections = websocket.app.state.agent_connections
     consumed = streams.consume_ticket(ticket, computer_id=computer_id)
@@ -124,7 +148,7 @@ async def screen_viewer(websocket: WebSocket, computer_id: int) -> None:
 
     receive_task = control_task = frame_task = disconnected_task = None
     try:
-        await websocket.accept()
+        await websocket.accept(subprotocol=SCREEN_PROTOCOL)
         receive_task = asyncio.create_task(websocket.receive_json())
         control_task = asyncio.create_task(viewer.control_queue.get())
         frame_task = asyncio.create_task(viewer.frame_queue.get())

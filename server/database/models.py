@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, ForeignKey, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, JSON, String, Text, ForeignKey, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -12,8 +12,10 @@ class Base(DeclarativeBase):
 
 class Computer(Base):
     __tablename__ = "computers"
+    __table_args__ = (CheckConstraint("workspace_id = 'default'", name="computer_single_workspace"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, default="default", server_default=text("'default'"))
     agent_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
     hostname: Mapped[str] = mapped_column(String(255), index=True)
     display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -34,7 +36,9 @@ class Computer(Base):
 
 class ActivationCode(Base):
     __tablename__ = "activation_codes"
+    __table_args__ = (CheckConstraint("workspace_id = 'default'", name="activation_single_workspace"),)
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, default="default", server_default=text("'default'"))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 

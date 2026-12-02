@@ -13,6 +13,36 @@ from server.routes.websocket import derive_agent_channel_credential
 
 
 class AgentWebSocketTests(unittest.TestCase):
+    def test_rotated_credential_cannot_finish_hello(self):
+        self.app.state.settings = replace(self.app.state.settings, agent_hello_timeout_seconds=5)
+        agent_id, computer_id = self._register_agent()
+        self._authorize(computer_id)
+        credential = self._issue_individual_credential(agent_id)
+        with self._connect_with_credential(agent_id, credential) as socket:
+            response = self.client.post(f'/api/v1/admin/agents/{agent_id}/credential', headers=self.dashboard_headers)
+            self.assertEqual(response.status_code, 200)
+            socket.send_json({'type': 'hello', 'agent_id': agent_id})
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            self.assertEqual(closed.exception.code, 1008)
+        self.assertIsNone(self.app.state.agent_connections.get(agent_id))
+
+    def test_rotated_credential_cannot_approve_consent_before_heartbeat(self):
+        self.app.state.settings = replace(self.app.state.settings, agent_heartbeat_timeout_seconds=5)
+        agent_id, computer_id = self._register_agent()
+        self._authorize(computer_id)
+        credential = self._issue_individual_credential(agent_id)
+        with self._connect_with_credential(agent_id, credential) as socket:
+            socket.send_json({'type': 'hello', 'agent_id': agent_id})
+            self.assertEqual(socket.receive_json()['type'], 'hello_ack')
+            consent = self.app.state.remote_consent.create(agent_id, computer_id, 'Synthetic')
+            self._issue_individual_credential(agent_id)  # offline rotation, no urgent message
+            socket.send_json({'type': 'session.consent_response', 'request_id': consent.request_id, 'accepted': True})
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            self.assertEqual(closed.exception.code, 1008)
+            self.assertNotEqual(consent.status, 'approved')
+
     def test_chat_rejects_nul_and_preserves_valid_messages(self):
         self.app.state.settings = replace(self.app.state.settings, agent_heartbeat_timeout_seconds=5)
         agent_id, computer_id = self._register_agent()
@@ -36,9 +66,7 @@ class AgentWebSocketTests(unittest.TestCase):
         with self._connect_with_credential(agent_id,credential) as socket:
             socket.send_json({'type':'hello','agent_id':agent_id})
             self.assertEqual(socket.receive_json()['type'],'hello_ack')
-            response = self.client.post(f'/api/v1/admin/agents/{agent_id}/credential',headers=self.dashboard_headers)
-            self.assertEqual(response.status_code,200)
-            self.assertEqual(socket.receive_json()['type'],'session.stop')
+            self._issue_individual_credential(agent_id)
             socket.send_json({'type':'chat.message','message_id':1,'sender':'client','message':'Must not persist'})
             with self.assertRaises(WebSocketDisconnect) as closed:
                 socket.receive_json()
@@ -46,6 +74,7 @@ class AgentWebSocketTests(unittest.TestCase):
         self.assertEqual(self.client.get(f'/api/v1/admin/computers/{computer_id}/messages',headers=self.dashboard_headers).json(),[])
 
     def test_admin_rotation_stops_live_channel_before_next_heartbeat(self):
+        self.app.state.settings = replace(self.app.state.settings, agent_heartbeat_timeout_seconds=5)
         agent_id, computer_id = self._register_agent()
         self._authorize(computer_id)
         credential = self._issue_individual_credential(agent_id)
@@ -58,8 +87,9 @@ class AgentWebSocketTests(unittest.TestCase):
             replacement = response.json()["credential"]
             self.assertEqual(socket.receive_json(),{"type":"session.stop","reason":"channel_unavailable"})
             self.assertEqual(consent.status,"cancelled")
-            socket.send_json({"type":"disconnect"})
-            self.assertEqual(socket.receive_json()["type"],"disconnect_ack")
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            self.assertEqual(closed.exception.code, 1008)
         with self.assertRaises(WebSocketDisconnect):
             with self._connect_with_credential(agent_id,credential):
                 pass
@@ -344,6 +374,7 @@ class AgentWebSocketTests(unittest.TestCase):
         self.assertIsNone(self.app.state.agent_connections.get(second_agent))
 
     def test_revoking_agent_sends_immediate_session_stop(self):
+        self.app.state.settings = replace(self.app.state.settings, agent_heartbeat_timeout_seconds=5)
         agent_id, computer_id = self._register_agent()
         self._authorize(computer_id)
         with self._connect(agent_id) as websocket:
@@ -358,8 +389,9 @@ class AgentWebSocketTests(unittest.TestCase):
                 websocket.receive_json(),
                 {"type": "session.stop", "reason": "authorization_revoked"},
             )
-            websocket.send_json({"type": "disconnect"})
-            self.assertEqual(websocket.receive_json()["type"], "disconnect_ack")
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                websocket.receive_json()
+            self.assertEqual(closed.exception.code, 1008)
         self.assertFalse(self.app.state.agent_connections.get(agent_id).connected)
 
     def test_unsupported_control_messages_are_not_implemented(self):

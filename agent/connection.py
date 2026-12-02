@@ -6,12 +6,14 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import math
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from threading import Event
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from websockets.exceptions import InvalidStatus, WebSocketException
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 from websockets.sync.client import connect
 
 from agent import __version__
@@ -19,6 +21,7 @@ from agent.remote_input import RemoteInputController, valid_control_input
 from agent.consent import ConsentController
 from agent.screen_capture import ScreenCapture
 from agent.client_app import ClientApp
+from agent.connection_diagnostics import ConnectionFailure, safe_traceback
 
 HEARTBEAT_ACK_TIMEOUT_SECONDS = 30
 CLOSE_ACK_TIMEOUT_SECONDS = 2
@@ -65,20 +68,26 @@ def _send_json(connection, message: dict) -> None:
 
 
 def _receive_json(connection, timeout: float) -> dict:
-    message = json.loads(connection.recv(timeout=timeout))
+    try:
+        message = json.loads(connection.recv(timeout=timeout))
+    except (json.JSONDecodeError, UnicodeError) as error:
+        raise ConnectionFailure("websocket.protocolo", "Mensagem WebSocket não é JSON válido") from error
     if not isinstance(message, dict):
-        raise RuntimeError("Mensagem inválida recebida no canal do agente")
+        raise ConnectionFailure("websocket.protocolo", "Esperado um objeto JSON no canal do agente")
     return message
 
 
 def validate_hello_ack(message: dict, agent_id: str) -> None:
     if message.get("type") != "hello_ack" or message.get("agent_id") != agent_id:
-        raise RuntimeError("Resposta hello_ack inválida")
+        raise ConnectionFailure("websocket.hello", "Resposta hello_ack inválida")
+    interval = message.get("heartbeat_interval", 30)
+    if type(interval) not in (int, float) or not 0 < interval <= 2**31 or not math.isfinite(interval):
+        raise ConnectionFailure("websocket.hello", "Intervalo de heartbeat inválido no hello_ack")
 
 
 def validate_heartbeat_ack(message: dict) -> None:
     if message.get("type") != "heartbeat_ack":
-        raise RuntimeError("Resposta heartbeat_ack inválida")
+        raise ConnectionFailure("websocket.heartbeat", "Resposta heartbeat_ack inválida")
 
 
 def _close_capture(capture: ScreenCapture) -> None:
@@ -175,6 +184,34 @@ def run_websocket_session(
     consent = ConsentController()
     control_consent = ConsentController()
     screen_size: tuple[int, int] | None = None
+    stage = "websocket.abertura"
+
+    def stop_input(*, require_complete=True):
+        nonlocal remote_input
+        current, remote_input = remote_input, None
+        if current is not None and current.stop() is False:
+            if client_app is not None:
+                client_app.control_stop_unconfirmed()
+            if require_complete:
+                raise ConnectionFailure("controle.encerramento", "Encerramento do controle não confirmado")
+
+    @contextmanager
+    def local_session_guard():
+        # This context exits before the WebSocket context, whose close handshake
+        # can block. Local access must stop before waiting on the network.
+        nonlocal capture
+        try:
+            yield
+        finally:
+            consent.stop()
+            control_consent.stop()
+            current_capture, capture = capture, None
+            try:
+                stop_input(require_complete=False)
+            finally:
+                if current_capture is not None:
+                    _close_capture(current_capture)
+
     try:
         with connect(
             target,
@@ -186,10 +223,12 @@ def run_websocket_session(
             ping_timeout=20,
             close_timeout=5,
             max_size=64 * 1024,
-        ) as connection:
+        ) as connection, local_session_guard():
+            stage = "websocket.hello"
             _send_json(connection, {"type": "hello", "agent_id": agent_id, "version": __version__})
             hello_ack = _receive_json(connection, timeout=10)
             validate_hello_ack(hello_ack, agent_id)
+            stage = "websocket.sessao"
             DIAGNOSTICS.info("Canal autenticado")
             if client_app is not None:
                 client_app.status("Conectado ao canal de suporte")
@@ -218,23 +257,20 @@ def run_websocket_session(
                 stopping_locally = consent_event is not None and consent_event.kind == "user_stop"
                 if capture is not None and not consent.is_active("view") and not stopping_locally:
                     if remote_input is not None:
-                        remote_input.stop()
-                        remote_input = None
+                        stop_input()
                     _close_capture(capture)
                     capture = None
                     screen_size = pending_frame = next_frame_at = None
                     control_consent.stop()
-                    _send_json(connection, {"type":"screen.stop_ack", "stopped":True, "reason":"session_inactive"})
+                    _send_json(connection, {"type":"screen.stop_ack", "stopped":True})
                 if remote_input is not None and not control_consent.is_active("control") and not stopping_locally:
-                    remote_input.stop()
-                    remote_input = None
+                    stop_input()
                     _send_json(connection, {"type":"control.stop_ack", "stopped":True, "reason":"session_inactive"})
 
                 if remote_input is not None and getattr(remote_input, "failed", False):
                     control_consent.stop()
                     failure_reason = getattr(remote_input, "failure_reason", None) or "backend_error"
-                    remote_input.stop()
-                    remote_input = None
+                    stop_input()
                     LOGGER.error("remote_control_stopped reason=input_failed detail=%s", failure_reason)
                     _send_json(
                         connection,
@@ -260,8 +296,7 @@ def run_websocket_session(
                         consent.stop()
                         control_consent.stop()
                         if remote_input is not None:
-                            remote_input.stop()
-                            remote_input = None
+                            stop_input()
                         if capture is not None:
                             _close_capture(capture)
                             capture = None
@@ -306,8 +341,7 @@ def run_websocket_session(
                         control_consent.stop()
                         if remote_input is not None:
                             LOGGER.error("remote_control_stopped reason=capture_failed")
-                            remote_input.stop()
-                            remote_input = None
+                            stop_input()
                             _send_json(
                                 connection,
                                 {
@@ -361,7 +395,7 @@ def run_websocket_session(
 
                 message_type = message.get("type")
                 if not _valid_agent_command(message):
-                    raise RuntimeError("Comando inválido recebido do servidor")
+                    raise ConnectionFailure("websocket.protocolo", "Comando fora do esquema permitido")
                 if message_type == "heartbeat_ack":
                     validate_heartbeat_ack(message)
                     now = time.monotonic()
@@ -373,13 +407,14 @@ def run_websocket_session(
                         client_app.receive_chat(message["message"])
                 elif message_type == "session.consent_request":
                     controller = consent if message["mode"] == "view" else control_consent
-                    if (message["mode"] == "control" and not consent.is_active("view")) or not controller.request(
+                    if (getattr(client_app, "_control_stop_unconfirmed", False) is True or
+                        (message["mode"] == "control" and not consent.is_active("view")) or not controller.request(
                         message["request_id"],
                         message["technician_name"],
                         message["mode"],
                         message["hostname"],
                         message["expires_in"],
-                    ):
+                    )):
                         _send_json(
                             connection,
                             {
@@ -401,8 +436,7 @@ def run_websocket_session(
                     consent.stop()
                     control_consent.stop()
                     if remote_input is not None:
-                        remote_input.stop()
-                        remote_input = None
+                        stop_input()
                     if capture is not None:
                         _close_capture(capture)
                         capture = None
@@ -477,8 +511,7 @@ def run_websocket_session(
                     control_consent.stop()
                     if remote_input is not None:
                         LOGGER.info("remote_control_stopped reason=screen_stopped")
-                        remote_input.stop()
-                        remote_input = None
+                        stop_input()
                         _send_json(
                             connection,
                             {"type": "control.stop_ack", "stopped": True, "reason": "screen_stopped"},
@@ -538,9 +571,9 @@ def run_websocket_session(
                             if candidate_input is not None:
                                 candidate_input.stop()
                             control_consent.stop()
-                            LOGGER.exception(
-                                "remote_control_start_rejected reason=input_unavailable exception=%s",
-                                type(exc).__name__,
+                            LOGGER.error(
+                                "remote_control_start_rejected reason=input_unavailable exception=%s\n%s",
+                                type(exc).__name__, safe_traceback(exc),
                             )
                             _send_json(
                                 connection,
@@ -550,8 +583,7 @@ def run_websocket_session(
                     control_consent.stop()
                     if remote_input is not None:
                         LOGGER.info("remote_control_stopped reason=operator_request")
-                        remote_input.stop()
-                        remote_input = None
+                        stop_input()
                     _send_json(connection, {"type": "control.stop_ack", "stopped": True})
                 elif message_type == "control.input":
                     if remote_input is None or not control_consent.is_active("control") or not consent.is_active("view"):
@@ -563,12 +595,11 @@ def run_websocket_session(
                         try:
                             remote_input.apply(message)
                         except Exception as exc:
-                            LOGGER.exception(
-                                "remote_control_stopped reason=input_failed exception=%s",
-                                type(exc).__name__,
+                            LOGGER.error(
+                                "remote_control_stopped reason=input_failed exception=%s\n%s",
+                                type(exc).__name__, safe_traceback(exc),
                             )
-                            remote_input.stop()
-                            remote_input = None
+                            stop_input()
                             _send_json(
                                 connection,
                                 {"type": "control.stop_ack", "stopped": True, "reason": "input_failed"},
@@ -578,8 +609,7 @@ def run_websocket_session(
                     control_consent.stop()
                     if remote_input is not None:
                         LOGGER.info("remote_control_stopped reason=%s", message["reason"])
-                        remote_input.stop()
-                        remote_input = None
+                        stop_input()
                         _send_json(
                             connection,
                             {"type": "control.stop_ack", "stopped": True, "reason": message["reason"]},
@@ -593,7 +623,7 @@ def run_websocket_session(
                     _send_json(connection, {"type": "screen.stop_ack", "stopped": True})
                     break
                 else:
-                    raise RuntimeError("Mensagem não suportada recebida do servidor")
+                    raise ConnectionFailure("websocket.protocolo", "Comando não suportado")
 
             if capture is not None:
                 _close_capture(capture)
@@ -601,8 +631,7 @@ def run_websocket_session(
             consent.stop()
             control_consent.stop()
             if remote_input is not None:
-                remote_input.stop()
-                remote_input = None
+                stop_input()
             _send_json(connection, {"type": "disconnect"})
             try:
                 _receive_json(connection, timeout=CLOSE_ACK_TIMEOUT_SECONDS)
@@ -610,16 +639,29 @@ def run_websocket_session(
                 pass
     except InvalidStatus as exc:
         status = exc.response.status_code
-        DIAGNOSTICS.warning("Canal recusado na abertura status_http=%d", status)
-        raise RuntimeError(f"Canal recusado na abertura (HTTP {status})") from None
+        detail = {
+            403: "upgrade recusado por credencial, aprovação ou política do servidor",
+            404: "rota WebSocket indisponível",
+            429: "limite de conexões atingido",
+        }.get(status, "upgrade WebSocket recusado")
+        raise ConnectionFailure(stage, f"HTTP {status}: {detail}") from exc
+    except ConnectionClosed as exc:
+        code = exc.rcvd.code if exc.rcvd else 1006
+        known_policy_reasons = {
+            "Já existe uma sessão ativa para este agente",
+            "Agente não autorizado",
+            "Handshake hello inválido",
+            "Mensagem hello não recebida",
+        }
+        reason = exc.rcvd.reason if exc.rcvd and exc.rcvd.reason in known_policy_reasons else ""
+        detail = f": {reason}" if reason else ""
+        raise ConnectionFailure(stage, f"Canal fechado (código {code}){detail}") from exc
     except (OSError, TimeoutError, WebSocketException) as exc:
-        DIAGNOSTICS.warning("Canal interrompido tipo=%s", type(exc).__name__)
-        raise RuntimeError("Canal WebSocket indisponível") from None
+        raise ConnectionFailure(stage, f"Falha no canal ({type(exc).__name__})") from exc
     finally:
         consent.stop()
         control_consent.stop()
-        if remote_input is not None:
-            remote_input.stop()
+        stop_input(require_complete=False)
         if capture is not None:
             _close_capture(capture)
         if client_app is not None:

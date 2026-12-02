@@ -4,6 +4,8 @@ import ctypes
 from ctypes import wintypes as w
 import logging
 
+from agent.connection_diagnostics import safe_traceback
+
 
 _CALLBACK = 0x8001
 _RESULT = ctypes.c_ssize_t
@@ -74,8 +76,8 @@ class WindowsTray:
                 if lparam in (0x0202, 0x0205):
                     self.root.after_idle(self._show_menu)
                 return 0
-        except Exception:
-            self.logger.exception("Falha ao processar mensagem da bandeja")
+        except Exception as error:
+            self.logger.error("Falha ao processar mensagem da bandeja\n%s", safe_traceback(error))
         return self.call_proc(self.original_proc, window, message, wparam, lparam)
 
     def _show_menu(self):

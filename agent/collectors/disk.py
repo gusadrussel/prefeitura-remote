@@ -7,6 +7,7 @@ import subprocess
 from typing import Any
 
 import psutil
+from agent.collectors.common import powershell_json
 
 
 def classify_rotational(value: Any, name: str = "", transport: str = "") -> str:
@@ -57,10 +58,6 @@ def _linux_disks() -> list[dict[str, Any]]:
 
 
 def _windows_disks() -> list[dict[str, Any]]:
-    executable = shutil.which("powershell.exe") or shutil.which("powershell")
-    if not executable:
-        return []
-
     script = (
         "$physical=Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object "
         "FriendlyName,SerialNumber,Size,MediaType,BusType; "
@@ -68,20 +65,12 @@ def _windows_disks() -> list[dict[str, Any]]:
         "Get-CimInstance Win32_DiskDrive | Select-Object DeviceID,Model,SerialNumber,"
         "Size,MediaType,InterfaceType | ConvertTo-Json -Compress}"
     )
-    try:
-        result = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
-        devices = json.loads(result.stdout or "[]")
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return []
+    devices = powershell_json(script)
 
     if isinstance(devices, dict):
         devices = [devices]
+    if not isinstance(devices, list):
+        return []
     return [
         {
             "name": device.get("DeviceID") or device.get("FriendlyName"),

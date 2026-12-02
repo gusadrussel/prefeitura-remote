@@ -1,12 +1,57 @@
 import unittest
 import time
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent.remote_input import RemoteInputController, valid_control_input
 
 
 class RemoteInputControllerTests(unittest.TestCase):
+    def test_stuck_native_call_does_not_block_stop_or_allow_second_controller(self):
+        entered, release = Event(), Event()
+        backend = Mock()
+
+        def stuck_move(*args):
+            entered.set()
+            release.wait()
+
+        backend.moveTo.side_effect = stuck_move
+        first = RemoteInputController(backend=backend)
+        second = RemoteInputController(backend=Mock())
+        first.start(100, 100)
+        try:
+            first.apply({"type": "control.input", "action": "pointer.down", "x": 0.5, "y": 0.5, "button": "left"})
+            self.assertTrue(entered.wait(1))
+            with patch("agent.remote_input.STOP_WAIT_SECONDS", 0.05):
+                started = time.monotonic()
+                with self.assertLogs("prefeitura_remote.agent.control", level="ERROR") as logs:
+                    first.stop()
+                self.assertLess(time.monotonic() - started, 0.5)
+            self.assertIn("remote_input_worker_stop_timeout", "\n".join(logs.output))
+            with self.assertRaises(RuntimeError):
+                second.start(100, 100)
+            with self.assertRaises(ValueError):
+                first.apply({"type": "control.input", "action": "key.down", "key": "a"})
+        finally:
+            release.set()
+            first.stop()
+        backend.mouseDown.assert_not_called()
+        second.start(100, 100)
+        second.stop()
+
+    def test_backend_failure_does_not_log_exception_message(self):
+        backend = Mock()
+        backend.moveTo.side_effect = RuntimeError("sensitive-input")
+        controller = RemoteInputController(backend=backend)
+        controller.start(100, 100)
+        with self.assertLogs("prefeitura_remote.agent.control", level="ERROR") as logs:
+            controller.apply({"type": "control.input", "action": "pointer.move", "x": 0.5, "y": 0.5})
+            controller._worker.join(timeout=2)
+        self.assertTrue(controller.failed)
+        self.assertEqual(controller.failure_reason, "RuntimeError")
+        self.assertNotIn("sensitive-input", "\n".join(logs.output))
+        controller.stop()
+
     def test_revocation_discards_inputs_already_queued_before_execution(self):
         entered, release = Event(), Event()
         authorized = Event()

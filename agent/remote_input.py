@@ -4,7 +4,9 @@ import math
 import logging
 from queue import Empty, Full, Queue
 import sys
-from threading import Thread
+from threading import Lock, Thread
+
+from agent.connection_diagnostics import safe_traceback
 
 CONTROL_KEYS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789") | frozenset(
     "enter esc tab space backspace delete insert home end pageup pagedown "
@@ -14,6 +16,8 @@ CONTROL_KEYS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789") | frozenset(
 POINTER_BUTTONS = frozenset({"left", "right"})
 MAX_PENDING_INPUTS = 64
 _STOP_WORKER = object()
+_INPUT_BACKEND_LOCK = Lock()
+STOP_WAIT_SECONDS = 1.0
 LOGGER = logging.getLogger("prefeitura_remote.agent.control")
 
 
@@ -97,6 +101,10 @@ class RemoteInputController:
             or not 1 <= height <= 32768
         ):
             raise ValueError("Resolução de controle inválida")
+        # A native call can outlive a stop request. Do not start a second
+        # controller until its predecessor has completed and released inputs.
+        if not _INPUT_BACKEND_LOCK.acquire(blocking=False):
+            raise RuntimeError("Controle indisponível: operação anterior ainda está encerrando")
         self._width = width
         self._height = height
         self._queue = Queue(maxsize=MAX_PENDING_INPUTS)
@@ -104,7 +112,13 @@ class RemoteInputController:
         self._failure_reason = None
         self._active = True
         self._worker = Thread(target=self._run, name="prefeitura-remote-input", daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException:
+            self._active = False
+            self._worker = None
+            _INPUT_BACKEND_LOCK.release()
+            raise
 
     def apply(self, message: dict) -> None:
         if not self._active or self._worker_failed or not self._authorization_check() or not valid_control_input(message):
@@ -132,12 +146,15 @@ class RemoteInputController:
                 self._apply_now(message)
         except Exception as exc:
             self._worker_failed = True
-            self._failure_reason = f"{type(exc).__name__}: {exc}"
-            LOGGER.exception("remote_input_worker_failed reason=%s", self._failure_reason)
+            self._failure_reason = type(exc).__name__
+            LOGGER.error("remote_input_worker_failed reason=%s\n%s", self._failure_reason, safe_traceback(exc))
         finally:
-            self._release_held_inputs()
-            self._discard_pending_inputs()
-            self._active = False
+            try:
+                self._release_held_inputs()
+                self._discard_pending_inputs()
+                self._active = False
+            finally:
+                _INPUT_BACKEND_LOCK.release()
 
     def _apply_now(self, message: dict) -> None:
         action = message["action"]
@@ -145,6 +162,8 @@ class RemoteInputController:
             x = min(self._width - 1, round(message["x"] * (self._width - 1)))
             y = min(self._height - 1, round(message["y"] * (self._height - 1)))
             self._backend.moveTo(x, y)
+            if not self._active or not self._authorization_check():
+                return
             if action == "pointer.down" and message["button"] not in self._buttons_down:
                 self._backend.mouseDown(button=message["button"])
                 self._buttons_down.add(message["button"])
@@ -183,19 +202,24 @@ class RemoteInputController:
         self._keys_down.clear()
         self._buttons_down.clear()
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self._active = False
         worker = self._worker
         if worker is None:
             self._release_held_inputs()
-            return
+            return True
         self._discard_pending_inputs()
         try:
             if worker.is_alive():
                 self._queue.put(_STOP_WORKER)
         except Exception:
             pass
-        worker.join()
-        self._worker = None
+        worker.join(timeout=STOP_WAIT_SECONDS)
+        if worker.is_alive():
+            LOGGER.error("remote_input_worker_stop_timeout")
+            return False
+        else:
+            self._worker = None
+            return True
 
     close = stop

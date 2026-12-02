@@ -3,10 +3,30 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 from server.config import DEFAULT_DATABASE_URL, PROJECT_ROOT, Settings, load_settings
+from server.main import create_app
 
 
 class ServerDatabaseConfigurationTests(unittest.TestCase):
+    def test_security_headers_are_independent_of_hsts(self):
+        for enabled in (False, True):
+            with self.subTest(hsts_enabled=enabled):
+                settings = Settings(database_url="sqlite://", agent_token="", dashboard_token="",
+                                    hsts_enabled=enabled)
+                app = create_app(settings, initialize_database=False)
+
+                with TestClient(app) as client:
+                    for path in ("/", "/missing-page"):
+                        response = client.get(path)
+                        self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
+                        self.assertEqual(response.headers.get("referrer-policy"), "same-origin")
+                        self.assertEqual(
+                            response.headers.get("strict-transport-security"),
+                            "max-age=31536000; includeSubDomains" if enabled else None,
+                        )
+
     def test_database_initialization_failure_disposes_engine_and_preserves_error(self):
         from unittest.mock import MagicMock
         from server.database.session import create_database

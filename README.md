@@ -140,7 +140,11 @@ python -m unittest discover -v
 
 ## Limites e próximos passos
 
-Este MVP ainda não oferece cadastro administrativo prévio de máquinas. A ingestão atual registra agentes com o token compartilhado; produção deve evoluir para credenciais individuais revogáveis e autenticação de técnicos para atribuição individual na auditoria. PostgreSQL está preparado via URL de conexão, mas não foi validado contra um servidor PostgreSQL neste ambiente. Coletores dependentes de CIM, módulos SMBIOS, GPU e detalhes físicos devem ser homologados em modelos reais de computadores Windows da prefeitura.
+O fluxo atual admite ativação por código de uso único e credenciais individuais revogáveis; o token compartilhado de agente é apenas uma opção legada que deve permanecer desabilitada fora de uma migração controlada. Um teste isolado com PostgreSQL real verificou ativação, aprovação, WSS e persistência após reinício; a configuração e os backups do provedor escolhido ainda exigem validação própria. O painel é de um único domínio administrativo: não habilite clientes distintos antes de implementar e testar o [isolamento entre clientes](deploy/ISOLAMENTO-CLIENTES.md). Coletores dependentes de CIM, módulos SMBIOS, GPU e detalhes físicos devem ser homologados nos computadores que serão utilizados.
+
+### Atualizações do cliente
+
+Atualizações automáticas ainda não estão disponíveis. Há uma base em desenvolvimento para assinar e verificar manifestos de versão, mas ela ainda não está integrada ao cliente e não baixa nem instala pacotes. O instalador atual grava em `Program Files` e exige privilégios administrativos; as instalações já existentes precisarão receber o mecanismo de atualização em uma primeira implantação autorizada. Antes de habilitá-lo, é necessário definir a guarda da chave de assinatura e o meio autorizado de instalação, além de testar a preservação do perfil, a recuperação de falhas e o comportamento durante sessões remotas em Windows de teste.
 ## Consentimento para acesso remoto
 
 O acesso remoto exige aprovação explícita do usuário no computador.

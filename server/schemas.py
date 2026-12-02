@@ -34,6 +34,35 @@ class TechnicianCreate(TechnicianLogin):
         return value
 
 
+class TechnicianUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str = Field(min_length=1, max_length=160)
+    password: SecretStr | None = None
+    authorized: bool = True
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_name(cls, value):
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Nome inválido")
+        return value.strip()
+
+
+class TicketUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=20_000)
+    status: Literal["open", "in_progress", "waiting", "resolved", "closed"]
+    priority: Literal["low", "normal", "high", "urgent"]
+
+    @field_validator("title", "description")
+    @classmethod
+    def validate_text(cls, value):
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Texto inválido")
+        return value.strip()
+
+
 class InventoryPayload(BaseModel):
     model_config = ConfigDict(extra="allow")
 
