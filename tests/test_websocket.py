@@ -336,6 +336,9 @@ class AgentWebSocketTests(unittest.TestCase):
         )
 
     def test_individual_credential_authenticates_and_revocation_closes_live_channel(self):
+        # This test exercises credential revalidation, not heartbeat expiry;
+        # allow the SQLite revocation to complete under a loaded test runner.
+        self.app.state.settings = replace(self.app.state.settings, agent_heartbeat_timeout_seconds=5)
         agent_id, computer_id = self._register_agent()
         self._authorize(computer_id)
         credential = self._issue_individual_credential(agent_id)

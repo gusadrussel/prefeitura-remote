@@ -143,14 +143,17 @@ def provision(source, *, replace=False, security=None):
     verify_install(security)
 
 
-def deactivate(security=None):
+def deactivate(security=None, *, archive_name=None, lock_held=False):
     if security is None:
         from agent.windows_security import WindowsSecurity
         security = WindowsSecurity()
-    if not security.context()['elevated'] or security.running():
+    if not security.context()['elevated'] or (not lock_held and security.running()):
         raise PermissionError('Desativação exige administrador e agente encerrado')
     profile = verify_install(security)
-    security.retire_profile(security.root()/'config.json',profile['authorized_sid'])
+    if archive_name is None:
+        security.retire_profile(security.root()/'config.json',profile['authorized_sid'])
+    else:
+        security.retire_profile(security.root()/'config.json',profile['authorized_sid'],archive_name=archive_name)
 
 
 def write_provision_source(path,raw,security=None):
@@ -186,4 +189,8 @@ def runtime_profile(security=None):
                         machine_id_file=root/'unused-agent-id',enrollment_token=None,
                         provisioned_agent_id=profile['agent_id'])
     with security.mutex(profile['authorized_sid']):
+        # An uninstall can archive the profile between the first read and
+        # mutex acquisition. Never run with the cached credential afterward.
+        if verify_install(security) != profile:
+            raise ManagedContextDenied('Perfil alterado durante a inicialização')
         yield config

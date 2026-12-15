@@ -247,14 +247,39 @@ class WindowsSecurity:
             return False
         raise PermissionError('Não foi possível verificar agente em execução')
 
-    def retire_profile(self,path,sid):
+    def retire_profile(self,path,sid,*,archive_name=None):
         from agent.managed import validate_acl
+        if archive_name is not None:
+            import re
+            if not re.fullmatch(r'retired-profile-[0-9a-f]{32}\.json',archive_name):
+                raise ValueError('Nome do perfil arquivado inválido')
         handle=self.k.CreateFileW(str(path),0x80040000,0,None,3,0x00200080,None)
         if handle == C.c_void_p(-1).value:
             raise C.WinError(C.get_last_error())
         try:
             if validate_acl(self.summary(handle)) != sid:
                 raise PermissionError('ACL do perfil não confirmada')
+        finally:
+            self.k.CloseHandle(handle)
+        archive=path.with_name(archive_name or ('retired-profile-'+uuid.uuid4().hex+'.json'))
+        # The directory is protected against writes by the account using the
+        # agent. Rename first so an interrupted operation remains recoverable.
+        self.checked(self.k.MoveFileExW(str(path),str(archive),8))
+        self.finalize_retired_profile(archive,sid)
+
+    def finalize_retired_profile(self,path,sid):
+        from agent.managed import validate_acl
+        handle=self.k.CreateFileW(str(path),0x80040000,0,None,3,0x00200080,None)
+        if handle == C.c_void_p(-1).value:
+            raise C.WinError(C.get_last_error())
+        try:
+            summary = self.summary(handle)
+            try:
+                validate_acl(summary,source=True,caller_sid=self.context()['sid'])
+                return
+            except PermissionError:
+                if validate_acl(summary) != sid:
+                    raise PermissionError('ACL do perfil arquivado não confirmada')
             with self.attributes('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)') as attrs:
                 present,defaulted=W.BOOL(),W.BOOL()
                 dacl=C.c_void_p()
@@ -265,14 +290,20 @@ class WindowsSecurity:
             validate_acl(self.summary(handle),source=True,caller_sid=self.context()['sid'])
         finally:
             self.k.CloseHandle(handle)
-        archive=path.with_name('retired-profile-'+uuid.uuid4().hex+'.json')
-        self.checked(self.k.MoveFileExW(str(path),str(archive),8))
 
     @contextmanager
     def mutex(self,sid):
         from agent.managed import MUTEX
-        sddl=f'O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;{sid})'
+        # An elevated uninstaller may run under a different administrator
+        # account. The owner must be assignable by the creating token, while
+        # the managed user's access remains explicitly limited by the DACL.
+        owner=self.context()['sid']
+        sddl=f'O:{owner}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;{sid})'
         with self.attributes(sddl) as attrs:
+            # A successful creation need not reset the thread's last-error
+            # value. An earlier ERROR_ALREADY_EXISTS must not make a fresh
+            # mutex look as though another agent holds it.
+            C.set_last_error(0)
             handle=self.checked(self.k.CreateMutexExW(C.byref(attrs),MUTEX,0,0x100001))
             exists=C.get_last_error()==183
         try:

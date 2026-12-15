@@ -214,7 +214,8 @@ def _enroll_with_retry(server_url, agent_id, enrollment_token, *, once=False):
             time.sleep(reconnect_delay(attempt))
             attempt += 1
 
-def _run(once: bool = False, print_json: bool = False, config_override=None) -> int:
+def _run(once: bool = False, print_json: bool = False, config_override=None,
+         *, update_handoff_factory=None) -> int:
     try:
         config = config_override if config_override is not None else load_config()
         agent_id = getattr(config,'provisioned_agent_id',None) or get_agent_id(config.machine_id_file)
@@ -247,10 +248,21 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
         authorization_state = None
         client_app = ClientApp(agent_id, config.server_url)
         managed_session = config_override is not None and not once
+        update_monitor = None
+        if managed_session:
+            try:
+                from agent.update_integration import managed_update_monitor
+                update_monitor = managed_update_monitor(config.server_url)
+                if update_monitor:
+                    client_app.set_update_monitor(update_monitor)
+            except (OSError, RuntimeError, ValueError):
+                DIAGNOSTICS.warning("Verificação de atualizações indisponível; revise a configuração de confiança")
         if managed_session and not client_app.start({}):
             DIAGNOSTICS.error("Interface do cliente indisponível; canal não iniciado")
             _show_error("A interface do cliente não pôde ser aberta. O canal de suporte não foi iniciado.")
             return 1
+        if update_monitor:
+            update_monitor.start()
 
         def send_inventory_update() -> None:
             nonlocal last_inventory_sent, pending_inventory, last_collection_attempt, authorization_state
@@ -291,6 +303,16 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
                 send_inventory_update()
 
         try:
+            # The normal managed client owns the unprivileged half of the
+            # update handoff. The scheduled SYSTEM helper independently
+            # validates the bundle, trust policy and transaction before it can
+            # mutate Program Files. Keep the factory injectable for tests and
+            # alternate hosts, but enable the real boundary by default.
+            if update_handoff_factory is None and managed_session and update_monitor:
+                from agent.update_handoff import UpdateHandoff
+                update_handoff_factory = UpdateHandoff
+            update_handoff = (update_handoff_factory(update_monitor)
+                              if managed_session and update_monitor and update_handoff_factory else None)
             while not (managed_session and client_app.closed.is_set()):
                 try:
                     send_inventory_if_due()
@@ -299,11 +321,17 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
                     elif authorization_state == "revoked":
                         client_app.status("Acesso revogado pela TI")
                     elif last_inventory_sent is not None:
-                        run_websocket_session(
+                        handoff_options = ({"update_handoff": update_handoff.poll} if update_handoff else {})
+                        handed_off = run_websocket_session(
                             config.server_url, agent_id, config.token or "", config.interval_seconds,
                             send_inventory_if_due, individual_credential=config.individual_credential,
                             client_app=client_app, stop_event=client_app.closed if managed_session else None,
+                            **handoff_options,
                         )
+                        if handed_off is True and update_handoff:
+                            # Return all the way through runtime_profile() so its
+                            # managed mutex is released for the protected worker.
+                            break
                         if managed_session and client_app.closed.is_set():
                             break
                         client_app.status("Canal desconectado — tentando reconectar")
@@ -325,6 +353,8 @@ def _run(once: bool = False, print_json: bool = False, config_override=None) -> 
                 reconnect_attempt += 1
             return 0
         finally:
+            if update_monitor:
+                update_monitor.stop()
             client_app.stop()
     except (OSError, RuntimeError, ValueError) as exc:
         reason = exc.reason if isinstance(exc, ConnectionFailure) else type(exc).__name__
@@ -378,6 +408,10 @@ def main() -> int:
     modes.add_argument('--activate-managed',metavar='SERVER_URL')
     modes.add_argument('--verify-managed-install',action='store_true')
     modes.add_argument('--deactivate-managed-install',action='store_true')
+    modes.add_argument('--prepare-managed-uninstall',action='store_true')
+    modes.add_argument('--provision-managed-update-key',action='store_true')
+    modes.add_argument('--provision-managed-update-policy',action='store_true')
+    modes.add_argument('--update-health-probe',action='store_true')
     modes.add_argument('--write-provision-source',metavar='DESTINATION')
     modes.add_argument('--distribution-self-check',nargs='?',const='',type=str,metavar='JSON')
     parser.add_argument('--replace-managed-profile',action='store_true')
@@ -394,13 +428,40 @@ def main() -> int:
     if args.activate_managed:
         from agent.activation import run_activation
         return run_activation(args.activate_managed)
+    if args.prepare_managed_uninstall:
+        from agent.uninstall import run_uninstall
+        return run_uninstall()
+    if args.provision_managed_update_key:
+        try:
+            from agent.update_provision import provision_update_key
+            provision_update_key()
+            return 0
+        except Exception as error:
+            DIAGNOSTICS.error('Provisionamento da chave de atualização falhou: %s', type(error).__name__)
+            return 1
+    if args.provision_managed_update_policy:
+        try:
+            from agent.update_provision import provision_update_policy
+            provision_update_policy()
+            return 0
+        except Exception as error:
+            DIAGNOSTICS.error('Provisionamento da polÃ­tica de atualizaÃ§Ãµes falhou: %s', type(error).__name__)
+            return 1
+    if args.update_health_probe:
+        try:
+            from agent.update_health import check_managed_channel
+            return 0 if check_managed_channel() else 1
+        except Exception as error:
+            DIAGNOSTICS.error('Verificação de conexão após atualização falhou: %s', type(error).__name__)
+            return 1
     if args.distribution_self_check is not None:
+        from agent import __version__
         from agent.windows_security import WindowsSecurity
         from agent.windows_tray import WindowsTray
         from agent.client_app import icon_path
 
         WindowsSecurity()  # resolves API signatures, never calls profile/token/ACL operations
-        result = json.dumps({'managed_schema':'prefeitura-managed-v1','native_bindings':'loaded',
+        result = json.dumps({'version':__version__,'managed_schema':'prefeitura-managed-v1','native_bindings':'loaded',
                              'tray_module':WindowsTray.__name__,'icon_packaged':icon_path().is_file(),
                              'desktop_accessed':False,'network_started':False,'acl_exercised':False})
         if args.distribution_self_check:

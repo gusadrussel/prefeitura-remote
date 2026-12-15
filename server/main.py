@@ -14,7 +14,9 @@ from server.config import Settings, load_settings
 from server.database.models import Computer
 from server.database.session import create_database
 from server.routes.api import router
+from server.routes.agent_deactivation import deactivation_router
 from server.routes.screen import screen_router
+from server.routes.updates import updates_router
 from server.routes.websocket import websocket_router
 from server.services.agent_connections import AgentConnectionRegistry
 from server.services.rate_limits import InMemoryRateLimiter
@@ -92,8 +94,10 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             return response
     app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(router)
+    app.include_router(deactivation_router)
     app.include_router(websocket_router)
     app.include_router(screen_router)
+    app.include_router(updates_router)
     app.mount(
         "/dashboard",
         StaticFiles(directory=PROJECT_ROOT / "dashboard", check_dir=False),

@@ -59,7 +59,7 @@ class ScreenCaptureLifecycleTests(unittest.TestCase):
         connection.send.side_effect = send
         return connection
 
-    def _run_session(self, connection, capture_factory, stop_event, remote_input=None):
+    def _run_session(self, connection, capture_factory, stop_event, remote_input=None, update_handoff=None):
         # Simulate explicit local acceptance, with real consent state validation.
         # Only UI rendering and the transport are replaced; no capture/input backend
         # can be reached before request -> local accept -> server result.
@@ -88,7 +88,7 @@ class ScreenCaptureLifecycleTests(unittest.TestCase):
         with patch("agent.connection.connect", return_value=connection), \
              patch.object(connection, "recv", side_effect=receive), \
              patch.object(ConsentController, "request", accept_request):
-            run_websocket_session(
+            return run_websocket_session(
                 "http://127.0.0.1:8000",
                 "agent-1",
                 "agent-token",
@@ -99,7 +99,34 @@ class ScreenCaptureLifecycleTests(unittest.TestCase):
                 remote_input_factory=(
                     remote_input if callable(remote_input) else lambda: remote_input
                 ) if remote_input is not None else None,
+                update_handoff=update_handoff,
             )
+
+    def test_update_waits_for_active_screen_to_stop(self):
+        stop_event = Event()
+        capture = FakeScreenCapture()
+        requested = Event()
+        messages = [
+            '{"type":"hello_ack","agent_id":"agent-1","heartbeat_interval":1}',
+            '{"type":"screen.start","max_fps":2}',
+            '{"type":"heartbeat_ack"}',
+            '{"type":"screen.stop"}',
+            '{"type":"disconnect_ack"}',
+        ]
+        def on_send(message):
+            if message['type'] == 'screen.start_ack' and message['accepted']:
+                requested.set()
+        connection = self._fake_websocket(messages, on_send)
+        def handoff():
+            if requested.is_set():
+                self.assertEqual(capture.close_count, 1)
+                return True
+            return False
+        result = self._run_session(connection, lambda **kwargs: capture, stop_event,
+                                   update_handoff=handoff)
+        self.assertTrue(result)
+        self.assertTrue(requested.is_set())
+        self.assertEqual(capture.close_count, 1)
 
     def test_capture_starts_only_on_request_and_stop_closes_it(self):
         stop_event = Event()

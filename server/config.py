@@ -44,6 +44,7 @@ class Settings:
     max_screen_viewers: int = 8
     max_request_bytes: int = 1_048_576
     sqlite_journal_mode: str = ''
+    update_repository: str = ""
     
 
     def __post_init__(self) -> None:
@@ -121,4 +122,5 @@ def load_settings() -> Settings:
         max_screen_viewers=int(os.getenv("PREFEITURA_MAX_SCREEN_VIEWERS", "8")),
         max_request_bytes=int(os.getenv("PREFEITURA_MAX_REQUEST_BYTES", "1048576")),
         sqlite_journal_mode=os.getenv('PREFEITURA_SQLITE_JOURNAL_MODE','').strip().upper(),
+        update_repository=os.getenv("PREFEITURA_UPDATE_REPOSITORY", "").strip(),
     )

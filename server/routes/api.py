@@ -512,7 +512,7 @@ def cancel_remote_access_request(
                     "type": "control.stop_ack", "stopped": True, "reason": "agent_disconnected",
                 })
         else:
-            # Dismiss only this pending/approved prompt on the agent.  A global
+            
             # stop here would also terminate another technician's session.
             connections.send(consent.agent_id, {
                 "type": "session.consent_result", "request_id": request_id,

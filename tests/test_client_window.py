@@ -93,9 +93,11 @@ class FakeBooleanVar:
 
 
 class ClientWindowTests(unittest.TestCase):
-    def run_window(self, script, *, tray_available=True):
+    def run_window(self, script, *, tray_available=True, monitor=None):
         root = FakeRoot(script)
         app = ClientApp("test-agent", "https://example.invalid")
+        if monitor:
+            app.set_update_monitor(monitor)
         tray = Mock()
         menu = []
 
@@ -108,7 +110,8 @@ class ClientWindowTests(unittest.TestCase):
         fake_tk = SimpleNamespace(
             Tk=lambda: root, Frame=FakeWidget, Label=FakeWidget, Button=FakeWidget,
             Checkbutton=FakeWidget, Entry=FakeWidget, Text=FakeWidget,
-            BooleanVar=FakeBooleanVar, messagebox=SimpleNamespace(askyesno=Mock(return_value=False)),
+            BooleanVar=FakeBooleanVar, messagebox=SimpleNamespace(askyesno=Mock(return_value=False),
+                                                                 showinfo=Mock(), showerror=Mock()),
         )
         # No real window, taskbar icon or user interaction is needed.
         with patch.dict(sys.modules, {"tkinter": fake_tk, "agent.windows_tray": SimpleNamespace(WindowsTray=make_tray)}), \
@@ -184,6 +187,23 @@ class ClientWindowTests(unittest.TestCase):
                                 for widget in root.descendants()))
 
         self.run_window(interact)
+
+    def test_verified_download_is_shown_as_not_installed(self):
+        monitor = Mock()
+        monitor.snapshot.return_value = {"automatic": True, "latest_version": "1.6.0",
+                                         "status": "staged", "history": []}
+
+        def interact(root):
+            root.run_poll()
+            texts = [widget.cget("text") for widget in root.descendants()]
+            self.assertTrue(any(isinstance(text, str) and "1.6.0" in text
+                                and "instalação indisponível" in text for text in texts))
+            self.messagebox.showinfo.assert_called_once()
+            history = next(widget for widget in root.descendants() if widget.cget("text") == "Histórico")
+            history.options["command"]()
+            self.assertEqual(self.messagebox.showinfo.call_count, 2)
+
+        self.run_window(interact, monitor=monitor)
 
 
 if __name__ == "__main__":

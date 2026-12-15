@@ -19,6 +19,71 @@ from server.routes.websocket import (
 
 
 class AgentWebSocketClientTests(unittest.TestCase):
+    def test_update_handoff_waits_until_consent_is_no_longer_active_or_pending(self):
+        for busy_controller, busy_method in ((0, "is_pending"), (1, "is_pending"),
+                                               (0, "is_active"), (1, "is_active")):
+            with self.subTest(controller=busy_controller, state=busy_method):
+                fake = MagicMock()
+                fake.__enter__.return_value = fake
+                fake.recv.side_effect = [
+                    json.dumps({"type": "hello_ack", "agent_id": "agent-1", "heartbeat_interval": 30}),
+                    TimeoutError(), json.dumps({"type": "disconnect_ack"}),
+                ]
+                controllers = [MagicMock(), MagicMock()]
+                for controller in controllers:
+                    controller.is_pending.return_value = False
+                    controller.is_active.return_value = False
+                    controller.poll.return_value = None
+                getattr(controllers[busy_controller], busy_method).side_effect = [True, False]
+                handoff = MagicMock(return_value=True)
+                with patch("agent.connection.connect", return_value=fake), \
+                     patch("agent.connection.ConsentController", side_effect=controllers):
+                    result = run_websocket_session("https://central.example.gov", "agent-1", "test", 300,
+                                                   lambda: None, update_handoff=handoff)
+                self.assertTrue(result)
+                handoff.assert_called_once_with()
+                # The first receive after hello was reached before the handoff.
+                self.assertEqual(fake.recv.call_count, 3)
+
+    def test_declined_update_handoff_keeps_agent_online(self):
+        fake = MagicMock()
+        fake.__enter__.return_value = fake
+        stop = threading.Event()
+        def receive(*args, **kwargs):
+            if fake.recv.call_count == 1:
+                return json.dumps({"type": "hello_ack", "agent_id": "agent-1", "heartbeat_interval": 30})
+            if fake.recv.call_count == 2:
+                stop.set()
+                raise TimeoutError()
+            return json.dumps({"type": "disconnect_ack"})
+        fake.recv.side_effect = receive
+        handoff = MagicMock(return_value=False)
+        with patch("agent.connection.connect", return_value=fake):
+            result = run_websocket_session("https://central.example.gov", "agent-1", "test", 300,
+                                           lambda: None, stop_event=stop, update_handoff=handoff)
+        self.assertFalse(result)
+        handoff.assert_called_once_with()
+
+    def test_committed_handoff_survives_network_failure_during_disconnect(self):
+        fake = MagicMock()
+        fake.__enter__.return_value = fake
+        fake.recv.return_value = json.dumps(
+            {"type": "hello_ack", "agent_id": "agent-1", "heartbeat_interval": 30}
+        )
+
+        def send(message):
+            if json.loads(message)["type"] == "disconnect":
+                raise OSError("connection lost after handoff")
+
+        fake.send.side_effect = send
+        with patch("agent.connection.connect", return_value=fake):
+            result = run_websocket_session(
+                "https://central.example.gov", "agent-1", "test", 300,
+                lambda: None, update_handoff=lambda: True,
+            )
+        self.assertTrue(result)
+        fake.__exit__.assert_called_once()
+
     def test_chat_round_trip_keeps_websocket_open_for_consent(self):
         stop = threading.Event()
         client = MagicMock()

@@ -144,7 +144,9 @@ O fluxo atual admite ativação por código de uso único e credenciais individu
 
 ### Atualizações do cliente
 
-Atualizações automáticas ainda não estão disponíveis. Há uma base em desenvolvimento para assinar e verificar manifestos de versão, mas ela ainda não está integrada ao cliente e não baixa nem instala pacotes. O instalador atual grava em `Program Files` e exige privilégios administrativos; as instalações já existentes precisarão receber o mecanismo de atualização em uma primeira implantação autorizada. Antes de habilitá-lo, é necessário definir a guarda da chave de assinatura e o meio autorizado de instalação, além de testar a preservação do perfil, a recuperação de falhas e o comportamento durante sessões remotas em Windows de teste.
+O cliente gerenciado pode consultar periodicamente um manifesto assinado e baixar um pacote cujo tamanho e SHA-256 correspondam aos dados autenticados. A consulta depende de uma chave pública Ed25519 previamente provisionada por um administrador como `update-public-key.bin`, com 32 bytes, no diretório protegido do perfil gerenciado; ela deve ter as mesmas garantias de proprietário e ACL de `config.json`. Sem essa chave, a consulta permanece desativada. O repositório e a assinatura são descritos em [UPDATE_REPOSITORY.md](UPDATE_REPOSITORY.md).
+
+**A instalação automática ainda não está disponível.** O pacote baixado é apenas uma cópia em cache no diretório do usuário e não deve ser executado com privilégios elevados. Existe um auxiliar experimental com revalidação, controle de versão e recuperação, mas ele ainda não está ligado ao fluxo normal ou agendado pelo instalador. Antes de ativá-lo, é necessário proteger sua inicialização antes do carregamento, garantir supervisão após interrupções e validar o comportamento real no Windows. As instalações anteriores também precisam receber uma primeira implantação autorizada desse mecanismo. A interface diferencia um pacote verificado de uma atualização instalada; consulte [UPDATE_SECURITY.md](UPDATE_SECURITY.md).
 ## Consentimento para acesso remoto
 
 O acesso remoto exige aprovação explícita do usuário no computador.

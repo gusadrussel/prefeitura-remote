@@ -11,6 +11,7 @@ import sys
 import threading
 from urllib.parse import urlsplit
 
+from agent import __version__
 from agent.connection_diagnostics import safe_traceback
 
 DIAGNOSTICS = logging.getLogger("prefeitura_remote.diagnostics")
@@ -52,6 +53,10 @@ class ClientApp:
         self._control_stop_unconfirmed = False
         self.closed = threading.Event()
         self.end_session = threading.Event()
+        self._update_monitor = None
+
+    def set_update_monitor(self, monitor) -> None:
+        self._update_monitor = monitor
 
     def start(self, inventory: dict) -> bool:
         if self._thread and self._thread.is_alive():
@@ -196,6 +201,40 @@ class ClientApp:
             settings.pack(fill="x", pady=(0, 8))
             label(settings, "Configurações", bold=True).pack(anchor="w")
             label(settings, f"Servidor · {self._server.hostname or 'Não configurado'}", fg=MUTED, size=9).pack(anchor="w")
+            label(settings, f"Versão instalada · {__version__}", fg=MUTED, size=9).pack(anchor="w")
+            monitor = self._update_monitor
+            if monitor:
+                update_status = label(settings, "Atualizações · aguardando verificação", fg=MUTED, size=9)
+                update_status.pack(anchor="w")
+                automatic = tk.BooleanVar(root, monitor.snapshot()["automatic"])
+
+                def set_automatic_updates():
+                    try:
+                        monitor.set_automatic(automatic.get())
+                    except OSError:
+                        messagebox.showerror("Atualizações", "Não foi possível salvar a configuração.", parent=root)
+
+                tk.Checkbutton(settings, text="Verificar atualizações automaticamente",
+                               variable=automatic, command=set_automatic_updates,
+                               bg=SURFACE, fg=TEXT, selectcolor=BACKGROUND,
+                               activebackground=SURFACE, activeforeground=TEXT).pack(anchor="w")
+
+                def check_updates():
+                    threading.Thread(target=monitor.check_now, daemon=True,
+                                     name="vyntra-manual-update-check").start()
+
+                def show_update_history():
+                    history = monitor.snapshot()["history"]
+                    lines = [f"{entry.get('at', '')}: {entry.get('status', '')} {entry.get('version') or ''}"
+                             for entry in history[-10:]]
+                    messagebox.showinfo("Histórico de verificações", "\n".join(lines) or "Nenhuma verificação.", parent=root)
+
+                update_actions = tk.Frame(settings, bg=SURFACE)
+                update_actions.pack(fill="x")
+                button(update_actions, "Verificar atualizações", check_updates, color="#273449").pack(side="left")
+                button(update_actions, "Histórico", show_update_history, color="#273449").pack(side="left", padx=(6, 0))
+            else:
+                label(settings, "Verificação de atualizações não configurada", fg=MUTED, size=9).pack(anchor="w")
             minimize = tk.BooleanVar(root, True)
             minimize_option = tk.Checkbutton(settings, text="Minimizar para a bandeja ao fechar a janela",
                                             variable=minimize, bg=SURFACE, fg=TEXT, selectcolor=BACKGROUND,
@@ -283,14 +322,27 @@ class ClientApp:
                     minimize_option.pack(anchor="w")
 
             self.update(inventory, "")
+            notified_version = None
 
             def poll():
-                nonlocal active, connected, pending, current_session
+                nonlocal active, connected, pending, current_session, notified_version
                 if self._shutdown.is_set():
                     root.quit()
                     return
                 with self._lock:
                     updates, self._updates = self._updates, {}
+                if monitor:
+                    update = monitor.snapshot()
+                    latest = update.get("latest_version") or "desconhecida"
+                    statuses = {"unknown": "aguardando verificação", "checking": "verificando",
+                                "current": "versão atual", "staged": "pacote verificado; instalação indisponível",
+                                "error": "falha na verificação"}
+                    update_status.config(text=f"Mais recente · {latest} · {statuses.get(update['status'], 'indisponível')}")
+                    if update["status"] == "staged" and latest != notified_version:
+                        notified_version = latest
+                        messagebox.showinfo("Atualização disponível",
+                                            f"A versão {latest} foi verificada e baixada. "
+                                            "A instalação automática ainda não está disponível.", parent=root)
                 if "inventory" in updates:
                     system = updates["inventory"].get("system") or {}
                     if system.get("hostname"):

@@ -175,7 +175,8 @@ def run_websocket_session(
     remote_input_factory: Callable[[], RemoteInputController] | None = None,
     individual_credential: bool = False,
     client_app: ClientApp | None = None,
-) -> None:
+    update_handoff: Callable[[], bool] | None = None,
+) -> bool:
     if not token:
         raise ValueError("Configure PREFEITURA_AGENT_TOKEN para autenticar o canal")
     target = websocket_url(server_url, agent_id)
@@ -185,6 +186,7 @@ def run_websocket_session(
     control_consent = ConsentController()
     screen_size: tuple[int, int] | None = None
     stage = "websocket.abertura"
+    handed_off = False
 
     def stop_input(*, require_complete=True):
         nonlocal remote_input
@@ -248,6 +250,15 @@ def run_websocket_session(
             while True:
                 if stop_event is not None and stop_event.is_set():
                     break
+                # Only the connection loop has authoritative visibility into both
+                # consent controllers and active capture/input. Never interrupt a
+                # pending or approved session merely because an update is ready.
+                if (update_handoff is not None and capture is None and remote_input is None
+                        and not consent.is_pending() and not control_consent.is_pending()
+                        and not consent.is_active("view") and not control_consent.is_active("control")):
+                    if update_handoff() is True:
+                        handed_off = True
+                        break
                 if client_app is not None and client_app.end_session.is_set():
                     client_app.end_session.clear()
                     consent.request_stop()
@@ -646,18 +657,26 @@ def run_websocket_session(
         }.get(status, "upgrade WebSocket recusado")
         raise ConnectionFailure(stage, f"HTTP {status}: {detail}") from exc
     except ConnectionClosed as exc:
-        code = exc.rcvd.code if exc.rcvd else 1006
-        known_policy_reasons = {
-            "Já existe uma sessão ativa para este agente",
-            "Agente não autorizado",
-            "Handshake hello inválido",
-            "Mensagem hello não recebida",
-        }
-        reason = exc.rcvd.reason if exc.rcvd and exc.rcvd.reason in known_policy_reasons else ""
-        detail = f": {reason}" if reason else ""
-        raise ConnectionFailure(stage, f"Canal fechado (código {code}){detail}") from exc
+        if handed_off:
+            # The worker already accepted responsibility for recovery. A
+            # failed close handshake must not make the caller reconnect while
+            # it still owns the managed-install mutex.
+            DIAGNOSTICS.info("Canal encerrado apos transferencia ao atualizador")
+        else:
+            code = exc.rcvd.code if exc.rcvd else 1006
+            known_policy_reasons = {
+                "Já existe uma sessão ativa para este agente",
+                "Agente não autorizado",
+                "Handshake hello inválido",
+                "Mensagem hello não recebida",
+            }
+            reason = exc.rcvd.reason if exc.rcvd and exc.rcvd.reason in known_policy_reasons else ""
+            detail = f": {reason}" if reason else ""
+            raise ConnectionFailure(stage, f"Canal fechado (código {code}){detail}") from exc
     except (OSError, TimeoutError, WebSocketException) as exc:
-        raise ConnectionFailure(stage, f"Falha no canal ({type(exc).__name__})") from exc
+        if not handed_off:
+            raise ConnectionFailure(stage, f"Falha no canal ({type(exc).__name__})") from exc
+        DIAGNOSTICS.info("Falha de fechamento do canal apos transferencia ao atualizador")
     finally:
         consent.stop()
         control_consent.stop()
@@ -669,3 +688,4 @@ def run_websocket_session(
             client_app.session_status("Compartilhamento inativo")
             while client_app.next_chat() is not None:
                 pass
+    return handed_off

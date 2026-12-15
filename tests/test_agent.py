@@ -2,9 +2,9 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
-from agent.agent import run
+from agent.agent import _run, run
 from agent.agent import _enroll_with_retry
 import urllib.error
 
@@ -14,6 +14,44 @@ from agent.agent import enroll_agent, reconnect_delay
 
 
 class AgentIdentityAndTransportTests(unittest.TestCase):
+    def test_injected_handoff_returns_through_managed_cleanup_only_after_commit(self):
+        config = SimpleNamespace(server_url='https://synthetic.invalid', token='synthetic',
+                                 individual_credential=True, interval_seconds=300,
+                                 machine_id_file=Path('unused'), enrollment_token=None,
+                                 provisioned_agent_id='synthetic')
+        monitor, handoff = Mock(), Mock()
+        factory = Mock(return_value=handoff)
+        with patch('agent.update_integration.managed_update_monitor', return_value=monitor), \
+             patch('agent.agent.ClientApp') as ui, \
+             patch('agent.agent.collect_inventory', return_value={'system': {'hostname': 'SYNTHETIC'}}), \
+             patch('agent.agent.send_inventory', return_value=None), \
+             patch('agent.agent.run_websocket_session', side_effect=[False, True]) as websocket:
+            ui.return_value.closed.is_set.return_value = False
+            ui.return_value.start.return_value = True
+            self.assertEqual(_run(config_override=config, update_handoff_factory=factory), 0)
+        factory.assert_called_once_with(monitor)
+        self.assertEqual(websocket.call_count, 2)
+        self.assertEqual(websocket.call_args.kwargs['update_handoff'], handoff.poll)
+        monitor.start.assert_called_once()
+        monitor.stop.assert_called_once()
+        ui.return_value.stop.assert_called_once()
+
+    def test_failed_handoff_setup_still_cleans_up_managed_client(self):
+        config = SimpleNamespace(server_url='https://synthetic.invalid', token='synthetic',
+                                 individual_credential=True, interval_seconds=300,
+                                 machine_id_file=Path('unused'), enrollment_token=None,
+                                 provisioned_agent_id='synthetic')
+        monitor = Mock()
+        with patch('agent.update_integration.managed_update_monitor', return_value=monitor), \
+             patch('agent.agent.ClientApp') as ui, \
+             patch('agent.agent.run_websocket_session') as websocket:
+            ui.return_value.start.return_value = True
+            factory = Mock(side_effect=RuntimeError('setup failed'))
+            self.assertEqual(_run(config_override=config, update_handoff_factory=factory), 1)
+        websocket.assert_not_called()
+        monitor.stop.assert_called_once()
+        ui.return_value.stop.assert_called_once()
+
     def test_enrollment_retries_transient_errors_but_never_conflicts(self):
         transient = RuntimeError("synthetic unavailable")
         transient.__cause__ = urllib.error.HTTPError("https://synthetic.invalid",503,"Unavailable",None,None)

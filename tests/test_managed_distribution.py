@@ -44,7 +44,8 @@ class FakeSecurity:
     def read(self,path,**kwargs): self.calls.append(('read',kwargs)); return path.read_bytes()
     def write_profile(self,path,data,sid,replace=False,source=False): self.calls.append('secure_source_write' if source else 'secure_write'); path.write_bytes(data)
     def prepare_source_directory(self,path): self.calls.append('secure_source_directory'); path.mkdir(exist_ok=True)
-    def retire_profile(self,path,sid): self.calls.append('retire_admin_only'); path.rename(path.with_name('retired.json'))
+    def retire_profile(self,path,sid,*,archive_name=None): self.calls.append('retire_admin_only'); path.rename(path.with_name(archive_name or 'retired.json'))
+    def finalize_retired_profile(self,path,sid): self.calls.append('finalize_archive')
     @contextmanager
     def mutex(self,sid):
         if self.busy: raise RuntimeError('already running')
@@ -53,6 +54,15 @@ class FakeSecurity:
 
 
 class ManagedPolicyTests(unittest.TestCase):
+    def test_runtime_rechecks_profile_after_acquiring_mutex(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sec = FakeSecurity(directory)
+            with patch('agent.managed.verify_install', side_effect=[profile(), FileNotFoundError('archived')]) as verify:
+                with self.assertRaises(FileNotFoundError):
+                    with runtime_profile(sec):
+                        self.fail('runtime entered after profile was archived')
+            self.assertEqual(verify.call_count, 2)
+
     def test_admin_source_is_prepared_before_secret_and_duplicate_keys_fail(self):
         with tempfile.TemporaryDirectory() as directory:
             sec=FakeSecurity(directory,elevated=True)
@@ -162,6 +172,59 @@ class ManagedPolicyTests(unittest.TestCase):
 
 
 class WindowsBoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name=='nt','Native ctypes boundary only available on Windows')
+    def test_new_mutex_ignores_stale_already_exists_error(self):
+        import ctypes
+        sec=object.__new__(WindowsSecurity); sec.k=MagicMock()
+        sec.k.CreateMutexExW.return_value=1
+        sec.context=lambda: {'sid':OTHER,'elevated':True,'session':1}
+        sec.checked=lambda result: result
+        @contextmanager
+        def attributes(sddl):
+            yield SecurityAttributes(0,None,False)
+        sec.attributes=attributes
+        ctypes.set_last_error(183)
+        with sec.mutex(SID):
+            pass
+        sec.k.CloseHandle.assert_called_once_with(1)
+
+    @unittest.skipUnless(os.name=='nt','Native ctypes boundary only available on Windows')
+    def test_existing_mutex_remains_rejected(self):
+        import ctypes
+        sec=object.__new__(WindowsSecurity); sec.k=MagicMock()
+        def existing(*args):
+            ctypes.set_last_error(183)
+            return 1
+        sec.k.CreateMutexExW.side_effect=existing
+        sec.context=lambda: {'sid':OTHER,'elevated':True,'session':1}
+        sec.checked=lambda result: result
+        @contextmanager
+        def attributes(sddl):
+            yield SecurityAttributes(0,None,False)
+        sec.attributes=attributes
+        with self.assertRaises(RuntimeError):
+            with sec.mutex(SID):
+                self.fail('mutex existente foi aceito')
+        sec.k.CloseHandle.assert_called_once_with(1)
+
+    @unittest.skipUnless(os.name=='nt','Native ctypes boundary only available on Windows')
+    def test_mutex_owner_is_creating_admin_not_managed_user(self):
+        sec=object.__new__(WindowsSecurity); sec.k=MagicMock()
+        sec.k.CreateMutexExW.return_value=1
+        sec.context=lambda: {'sid':OTHER,'elevated':True,'session':1}
+        sec.checked=lambda result: result
+        descriptors=[]
+        @contextmanager
+        def attributes(sddl):
+            descriptors.append(sddl)
+            yield SecurityAttributes(0,None,False)
+        sec.attributes=attributes
+        with patch('agent.windows_security.C.get_last_error',return_value=0):
+            with sec.mutex(SID):
+                pass
+        self.assertTrue(descriptors[0].startswith(f'O:{OTHER}D:P'))
+        self.assertIn(f'(A;;0x00100001;;;{SID})',descriptors[0])
+
     def test_mismatched_file_reader_is_rejected_before_content_read(self):
         sec=object.__new__(WindowsSecurity); sec.k=MagicMock()
         sec.summary=MagicMock(return_value=acl())
